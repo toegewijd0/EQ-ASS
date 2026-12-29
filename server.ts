@@ -12,7 +12,21 @@ import { unzipSync, strFromU8 } from 'fflate';
 import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
 import { clampMaxWordsPerLine, normalizeGeminiSegmentsToSrt } from './src/utils/geminiSrtHelpers.ts';
+import { normalizeAiEditorSuggestions } from './src/utils/aiEditorMemory.ts';
 import { normalizeMusicDynamicsPlan } from './src/utils/musicDynamics.ts';
+import { mergeTransitionsBanks } from './src/utils/transitionsBank.ts';
+import {
+  DEFAULT_RAW_DRIVE_PATH,
+  streamRemoteUrlToDrive,
+} from './src/server/driveStreamTransfer.ts';
+import {
+  buildTranscriptionJson,
+  DEFAULT_DEEP_LEARNING_STORE,
+  parseFfmpegSilenceDetect,
+  parseOneGoSnippetSummary,
+  type DeepLearningStore,
+  type SurgeryRecordEntry,
+} from './src/utils/surgeryTranscribe.ts';
 import {
   parseAssStyleTemplate,
   slugifyStyleId,
@@ -22,6 +36,17 @@ import {
 // Shared server-side Gemini client (never exposed to browser)
 const geminiAi = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
+// Dedicated v1beta client for audio transcription (gemini-3.5-transcribe)
+const audioAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
   httpOptions: {
     headers: {
       'User-Agent': 'aistudio-build',
@@ -766,6 +791,17 @@ async function startServer() {
       req.path === '/api/subtitle-styles' ||
       req.path === '/api/theme-presets' ||
       req.path === '/api/video-styles' ||
+      req.path === '/api/transitions' ||
+      req.path === '/api/effects/describe' ||
+      req.path === '/api/ai-editor-memory' ||
+      req.path === '/api/ai/editor-suggest' ||
+      req.path === '/api/surgery/stream-to-drive' ||
+      req.path === '/api/surgery/extract-audio-copy' ||
+      req.path === '/api/surgery/transcribe' ||
+      req.path === '/api/surgery/transcribe-local' ||
+      req.path === '/api/surgery/comprehend' ||
+      req.path === '/api/surgery/feedback' ||
+      req.path === '/api/surgery/resynthesize' ||
       req.path === '/api/run-render-bat'
     ) {
       return next();
@@ -933,6 +969,1265 @@ async function startServer() {
       res.json({ ok: true, styles: raw });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Could not save theme presets.' });
+    }
+  });
+
+  // Universal-root Transitions Bank (styles/transitions.json)
+  const TRANSITIONS_BANK_PATH = path.resolve(STYLES_DIR, 'transitions.json');
+  const readTransitionsFile = async () => {
+    try {
+      const raw = await fsp.readFile(TRANSITIONS_BANK_PATH, 'utf8');
+      return mergeTransitionsBanks(JSON.parse(raw));
+    } catch {
+      return mergeTransitionsBanks([]);
+    }
+  };
+  app.get('/api/transitions', async (_req, res) => {
+    const transitions = await readTransitionsFile();
+    res.json({ ok: true, transitions });
+  });
+  app.post('/api/transitions', express.json({ limit: '5mb' }), async (req, res) => {
+    try {
+      const list = mergeTransitionsBanks(req.body?.transitions ?? req.body);
+      await fsp.mkdir(STYLES_DIR, { recursive: true });
+      await fsp.writeFile(TRANSITIONS_BANK_PATH, JSON.stringify(list, null, 2), 'utf8');
+      res.json({ ok: true, transitions: list });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Could not save transitions bank.' });
+    }
+  });
+
+  // Universal-root Ai-Editor Feedback & Learning Memory Bank (styles/ai_editor_memory.json)
+  const AI_EDITOR_MEMORY_PATH = path.resolve(STYLES_DIR, 'ai_editor_memory.json');
+  const readAiEditorMemoryFile = async () => {
+    try {
+      const raw = await fsp.readFile(AI_EDITOR_MEMORY_PATH, 'utf8');
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && Array.isArray(parsed.entries)
+        ? parsed
+        : { entries: [], updatedAt: new Date().toISOString() };
+    } catch {
+      return { entries: [], updatedAt: new Date().toISOString() };
+    }
+  };
+  app.get('/api/ai-editor-memory', async (_req, res) => {
+    const memory = await readAiEditorMemoryFile();
+    res.json({ ok: true, memory });
+  });
+  app.post('/api/ai-editor-memory', express.json({ limit: '5mb' }), async (req, res) => {
+    try {
+      const raw = req.body?.memory ?? req.body;
+      if (!raw || typeof raw !== 'object' || !Array.isArray(raw.entries)) {
+        res.status(400).json({ error: 'Invalid Ai-Editor memory payload.' });
+        return;
+      }
+      await fsp.mkdir(STYLES_DIR, { recursive: true });
+      await fsp.writeFile(AI_EDITOR_MEMORY_PATH, JSON.stringify(raw, null, 2), 'utf8');
+      res.json({ ok: true, memory: raw });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Could not save Ai-Editor memory.' });
+    }
+  });
+
+  // ── Universal Surgery Learning Stores (styles/Records.json & styles/DeepLearning.json) ──
+  const SURGERY_RECORDS_PATH = path.resolve(STYLES_DIR, 'Records.json');
+  const DEEP_LEARNING_PATH = path.resolve(STYLES_DIR, 'DeepLearning.json');
+  const SURGERY_WORK_DIR = path.resolve(process.cwd(), 'surgery_work');
+
+  const readRecordsFile = async (): Promise<SurgeryRecordEntry[]> => {
+    try {
+      const raw = await fsp.readFile(SURGERY_RECORDS_PATH, 'utf8');
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const readDeepLearningFile = async (): Promise<DeepLearningStore> => {
+    try {
+      const raw = await fsp.readFile(DEEP_LEARNING_PATH, 'utf8');
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object'
+        ? { ...DEFAULT_DEEP_LEARNING_STORE, ...parsed }
+        : DEFAULT_DEEP_LEARNING_STORE;
+    } catch {
+      return DEFAULT_DEEP_LEARNING_STORE;
+    }
+  };
+
+  const extractInteractionJsonText = (interaction: unknown): string => {
+    const it = interaction as {
+      output_text?: string;
+      outputs?: Array<{ type?: string; text?: string }>;
+    };
+    const raw =
+      (Array.isArray(it.outputs)
+        ? it.outputs
+            .filter((o) => o && (o.type === 'text' || typeof o.text === 'string'))
+            .map((o) => o.text || '')
+            .join('\n')
+        : '') || it.output_text || '';
+    return raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  };
+
+  const synthesizeDeepLearningWithGemini = async (
+    records: SurgeryRecordEntry[],
+    prev: DeepLearningStore,
+  ): Promise<DeepLearningStore> => {
+    if (!process.env.GEMINI_API_KEY) {
+      throw new Error('GEMINI_API_KEY is not configured on the server.');
+    }
+    const recent = records.slice(0, 40).map((r) => ({
+      category: r.category,
+      rating: r.rating,
+      feedback: r.feedback,
+      params: r.extractedParams,
+      date: r.createdAt.slice(0, 10),
+    }));
+
+    const interaction = await geminiAi.interactions.create({
+      model: 'gemini-helium',
+      system_instruction:
+        'You maintain an AI-native deep learning memory database (`DeepLearning.json`) for a video editing & clipping studio. Write terse, high-signal, machine-actionable rules optimized for LLM reasoning (NOT fluffy human prose). Preserve valid prior learnings and integrate new evidence. Return ONLY valid JSON matching the schema.',
+      input: JSON.stringify({
+        previous_version: prev.version,
+        previous_rules: prev.aiNativeRules,
+        previous_heuristics: prev.parameterHeuristics,
+        previous_avoid: prev.failurePatternsToAvoid,
+        previous_winning: prev.provenWinningPatterns,
+        previous_comprehension: prev.comprehensionGuidelines,
+        previous_editing: prev.editingGuidelines,
+        records_recent: recent,
+      }),
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            ai_native_rules: { type: 'array', items: { type: 'string' } },
+            parameter_heuristics: { type: 'array', items: { type: 'string' } },
+            failure_patterns_to_avoid: { type: 'array', items: { type: 'string' } },
+            proven_winning_patterns: { type: 'array', items: { type: 'string' } },
+            comprehension_guidelines: { type: 'array', items: { type: 'string' } },
+            editing_guidelines: { type: 'array', items: { type: 'string' } },
+            summary_prompt_block: { type: 'string' },
+          },
+          required: ['ai_native_rules', 'summary_prompt_block'],
+        },
+      },
+      store: false,
+    });
+
+    const parsed = JSON.parse(extractInteractionJsonText(interaction)) as Record<string, unknown>;
+    const heuristics: Record<string, string> = {};
+    if (Array.isArray(parsed.parameter_heuristics)) {
+      parsed.parameter_heuristics.forEach((h, i) => {
+        const txt = String(h || '').trim();
+        const sep = txt.indexOf(':');
+        if (sep > 0) heuristics[txt.slice(0, sep).trim()] = txt.slice(sep + 1).trim();
+        else if (txt) heuristics[`rule_${i + 1}`] = txt;
+      });
+    }
+
+    const next: DeepLearningStore = {
+      version: (prev.version || 0) + 1,
+      updatedAt: new Date().toISOString(),
+      recordCountAnalyzed: records.length,
+      aiNativeRules: Array.isArray(parsed.ai_native_rules) ? parsed.ai_native_rules.map(String) : prev.aiNativeRules,
+      parameterHeuristics: Object.keys(heuristics).length > 0 ? heuristics : prev.parameterHeuristics,
+      failurePatternsToAvoid: Array.isArray(parsed.failure_patterns_to_avoid)
+        ? parsed.failure_patterns_to_avoid.map(String)
+        : prev.failurePatternsToAvoid,
+      provenWinningPatterns: Array.isArray(parsed.proven_winning_patterns)
+        ? parsed.proven_winning_patterns.map(String)
+        : prev.provenWinningPatterns,
+      comprehensionGuidelines: Array.isArray(parsed.comprehension_guidelines)
+        ? parsed.comprehension_guidelines.map(String)
+        : prev.comprehensionGuidelines,
+      editingGuidelines: Array.isArray(parsed.editing_guidelines)
+        ? parsed.editing_guidelines.map(String)
+        : prev.editingGuidelines,
+      summaryPromptBlock: String(parsed.summary_prompt_block || prev.summaryPromptBlock),
+    };
+    await fsp.mkdir(STYLES_DIR, { recursive: true });
+    await fsp.writeFile(DEEP_LEARNING_PATH, JSON.stringify(next, null, 2), 'utf8');
+    return next;
+  };
+
+  // Generate hidden AI-native description for any Effect (Transition or Overlay)
+  app.post('/api/effects/describe', express.json({ limit: '1mb' }), async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(500).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+        return;
+      }
+      const effect = req.body?.effect;
+      if (!effect || typeof effect !== 'object') {
+        res.status(400).json({ error: 'Missing effect payload.' });
+        return;
+      }
+      const interaction = await geminiAi.interactions.create({
+        model: 'gemini-helium',
+        system_instruction:
+          'You write ultra-dense, AI-native technical descriptors for video transitions and overlays so ANOTHER Gemini model can decide precisely when and where to apply them. Do NOT write fluffy marketing copy for humans. Emit structured compact lines: [TYPE] [TAG] [ENERGY] [MOTION] [COLOR_LUMA] [EFFECT_STACK] [IDEAL_BEAT] [AVOID_WHEN] [DURATION_PROFILE].',
+        input: JSON.stringify(effect),
+        store: false,
+      });
+      const aiDescription = extractInteractionJsonText(interaction);
+      const updatedAt = new Date().toISOString();
+      // Persist directly into styles/transitions.json if matching id exists
+      const bank = await readTransitionsFile();
+      const idx = bank.findIndex((t) => t.id === effect.id);
+      if (idx >= 0) {
+        bank[idx] = { ...bank[idx], aiDescription, aiDescriptionUpdatedAt: updatedAt };
+        await fsp.mkdir(STYLES_DIR, { recursive: true });
+        await fsp.writeFile(TRANSITIONS_BANK_PATH, JSON.stringify(bank, null, 2), 'utf8');
+      }
+      res.json({ ok: true, aiDescription, updatedAt });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to generate AI description.' });
+    }
+  });
+
+  // 1) Surgery: Stream remote URL directly to Google Drive (URL-to-Drive engine)
+  app.post('/api/surgery/stream-to-drive', express.json({ limit: '256kb' }), async (req, res) => {
+    const authHeader = String(req.headers.authorization || '');
+    const accessToken = authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice('bearer '.length).trim()
+      : '';
+    if (!accessToken) {
+      res.status(401).json({ error: 'Google Drive authorization token is missing. Please connect Google Drive.' });
+      return;
+    }
+    const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    if (!url) {
+      res.status(400).json({ error: 'A valid remote file URL is required.' });
+      return;
+    }
+    const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName : undefined;
+    const folderPath =
+      typeof req.body?.folderPath === 'string' && req.body.folderPath.trim()
+        ? req.body.folderPath.trim()
+        : DEFAULT_RAW_DRIVE_PATH;
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const sendEv = (event: string, data: unknown) => {
+      if (!res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+    const abortCtrl = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) abortCtrl.abort();
+    };
+    res.on('close', onClose);
+
+    try {
+      const result = await streamRemoteUrlToDrive({
+        url,
+        fileName,
+        folderPath,
+        accessToken,
+        signal: abortCtrl.signal,
+        onProgress: (p) => sendEv('progress', p),
+      });
+      sendEv('complete', result);
+    } catch (err) {
+      if (!(err instanceof Error && err.name === 'AbortError')) {
+        sendEv('error', {
+          message: err instanceof Error ? err.message : 'Stream transfer failed.',
+        });
+      }
+    } finally {
+      res.off('close', onClose);
+      if (!res.writableEnded) res.end();
+    }
+  });
+
+  // Helper: map ffprobe codec_name to lossless container extension
+  const codecToAudioExt = (codec: string): string => {
+    const c = (codec || '').toLowerCase();
+    if (c.includes('aac')) return '.m4a';
+    if (c.includes('mp3')) return '.mp3';
+    if (c.includes('opus')) return '.opus';
+    if (c.includes('vorbis')) return '.ogg';
+    if (c.includes('flac')) return '.flac';
+    if (c.includes('pcm')) return '.wav';
+    if (c.includes('ac3')) return '.ac3';
+    if (c.includes('eac3')) return '.eac3';
+    return '.mka';
+  };
+
+  // 2a) Surgery: Create video folder + extract audio via ffmpeg -c:a copy (zero re-encode)
+  app.post('/api/surgery/extract-audio-copy', upload.single('media'), async (req, res) => {
+    let downloadedVideoPath: string | null = null;
+    try {
+      await fsp.mkdir(SURGERY_WORK_DIR, { recursive: true });
+      let inputVideoPath = '';
+      let originalName = '';
+
+      if (req.file) {
+        inputVideoPath = req.file.path;
+        originalName = req.file.originalname || path.basename(req.file.path);
+      } else {
+        // Parse JSON manually since global 1mb json parser is bypassed for this route
+        const rawBody = await new Promise<string>((resolve) => {
+          let buf = '';
+          req.on('data', (chunk) => { buf += chunk; });
+          req.on('end', () => resolve(buf));
+        });
+        const body = rawBody ? (JSON.parse(rawBody) as { driveFileId?: string; driveFileName?: string }) : {};
+        const driveFileId = String(body.driveFileId || '').trim();
+        originalName = String(body.driveFileName || 'drive_video.mp4').trim();
+        const authHeader = String(req.headers.authorization || '');
+        const token = authHeader.toLowerCase().startsWith('bearer ')
+          ? authHeader.slice('bearer '.length).trim()
+          : '';
+        if (!driveFileId || !token) {
+          res.status(400).json({ error: 'Provide a local video file or Google Drive file ID + Bearer token.' });
+          return;
+        }
+        const safeStemTmp = path.basename(originalName, path.extname(originalName)).replace(/[^a-zA-Z0-9_-]+/g, '_') || 'video';
+        const folderPath = path.join(SURGERY_WORK_DIR, safeStemTmp);
+        await fsp.mkdir(folderPath, { recursive: true });
+        downloadedVideoPath = path.join(folderPath, path.basename(originalName).replace(/[^a-zA-Z0-9._-]+/g, '_'));
+        const driveRes = await fetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}?alt=media&supportsAllDrives=true`,
+          { headers: { Authorization: `Bearer ${token}` } },
+        );
+        if (!driveRes.ok || !driveRes.body) {
+          throw new Error(`Could not download video from Drive (HTTP ${driveRes.status}).`);
+        }
+        const arrBuf = await driveRes.arrayBuffer();
+        await fsp.writeFile(downloadedVideoPath, Buffer.from(arrBuf));
+        inputVideoPath = downloadedVideoPath;
+      }
+
+      const stem = path.basename(originalName, path.extname(originalName)).replace(/[^a-zA-Z0-9_-]+/g, '_') || 'source';
+      const folderPath = path.join(SURGERY_WORK_DIR, stem);
+      await fsp.mkdir(folderPath, { recursive: true });
+
+      const codec = await new Promise<string>((resolve) => {
+        const p = spawn('ffprobe', [
+          '-v', 'error', '-select_streams', 'a:0',
+          '-show_entries', 'stream=codec_name',
+          '-of', 'default=noprint_wrappers=1:nokey=1',
+          inputVideoPath,
+        ]);
+        let out = '';
+        p.stdout.on('data', (d) => { out += d; });
+        p.on('close', () => resolve(out.trim() || 'aac'));
+        p.on('error', () => resolve('aac'));
+      });
+
+      const ext = codecToAudioExt(codec);
+      const audioName = `${stem}${ext}`;
+      const audioPath = path.join(folderPath, audioName);
+
+      await new Promise<void>((resolve, reject) => {
+        const p = spawn('ffmpeg', [
+          '-y', '-hide_banner', '-loglevel', 'error',
+          '-i', inputVideoPath,
+          '-vn', '-map', '0:a:0', '-c:a', 'copy',
+          audioPath,
+        ]);
+        let stderr = '';
+        p.stderr.on('data', (d) => { stderr += d; });
+        p.on('close', (code) => {
+          if (code === 0) resolve();
+          else reject(new Error(`ffmpeg -c:a copy failed (code ${code}): ${stderr.slice(0, 200)}`));
+        });
+        p.on('error', (err) => reject(err));
+      });
+
+      if (req.file) {
+        await fsp.unlink(req.file.path).catch(() => {});
+      }
+
+      res.json({ ok: true, audioPath, audioName, codec, folderPath });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Lossless audio extraction failed.' });
+    }
+  });
+
+  // 2a-list) Surgery: list already-extracted audio files in surgery_work/ so users can transcribe without re-downloading
+  app.get('/api/surgery/extracted', async (_req, res) => {
+    try {
+      await fsp.mkdir(SURGERY_WORK_DIR, { recursive: true });
+      const dirs = await fsp.readdir(SURGERY_WORK_DIR, { withFileTypes: true });
+      const items: Array<{
+        folderPath: string;
+        folderName: string;
+        audioPath: string;
+        audioName: string;
+        sizeBytes: number;
+        codec: string;
+        durationSec: number;
+        hasCheckpoint: boolean;
+        checkpointChunksDone: number;
+      }> = [];
+      const audioExts = new Set(['.m4a', '.mp3', '.aac', '.wav', '.ogg', '.opus', '.flac']);
+      const probeDurQuick = (fp: string): Promise<number> =>
+        new Promise((resolve) => {
+          const p = spawn('ffprobe', [
+            '-v', 'error', '-show_entries', 'format=duration',
+            '-of', 'default=noprint_wrappers=1:nokey=1', fp,
+          ]);
+          let out = '';
+          p.stdout.on('data', (d) => { out += d; });
+          p.on('close', () => resolve(Number.parseFloat(out.trim()) || 0));
+          p.on('error', () => resolve(0));
+        });
+      for (const d of dirs) {
+        if (!d.isDirectory()) continue;
+        const folderPath = path.join(SURGERY_WORK_DIR, d.name);
+        const entries = await fsp.readdir(folderPath, { withFileTypes: true });
+        for (const f of entries) {
+          if (!f.isFile()) continue;
+          const ext = path.extname(f.name).toLowerCase();
+          if (!audioExts.has(ext)) continue;
+          const audioPath = path.join(folderPath, f.name);
+          const stat = await fsp.stat(audioPath);
+          const durationSec = await probeDurQuick(audioPath);
+          const cpPath = audioPath.replace(/\.[^.]+$/, '') + '_tx_checkpoint.json';
+          let hasCheckpoint = false;
+          let checkpointChunksDone = 0;
+          if (fs.existsSync(cpPath)) {
+            try {
+              const cp = JSON.parse(await fsp.readFile(cpPath, 'utf8')) as { nextChunkIndex?: number };
+              hasCheckpoint = true;
+              checkpointChunksDone = Number(cp.nextChunkIndex) || 0;
+            } catch {
+              // ignore corrupt checkpoint
+            }
+          }
+          items.push({
+            folderPath,
+            folderName: d.name,
+            audioPath,
+            audioName: f.name,
+            sizeBytes: stat.size,
+            codec: ext.replace(/^\./, ''),
+            durationSec,
+            hasCheckpoint,
+            checkpointChunksDone,
+          });
+        }
+      }
+      res.json({ ok: true, items });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to list extracted audio.' });
+    }
+  });
+
+  // 2b) Surgery: Chunked SSE Gemini word-level transcription + FFmpeg silence detection -> Whisper-schema JSON
+  app.post('/api/surgery/transcribe', express.json({ limit: '2mb' }), async (req, res) => {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+      return;
+    }
+    const audioPath = String(req.body?.audioPath || '').trim();
+    const language = String(req.body?.language || 'fa').trim() || 'fa';
+    const silenceThreshold = Number.isFinite(Number(req.body?.silenceThreshold))
+      ? Number(req.body.silenceThreshold)
+      : -40;
+    const minSilenceLen = Math.max(10, Number(req.body?.minSilenceLen) || 30);
+    const requestedChunkSec = Number(req.body?.chunkSec);
+    // Default 600s (10 min) keeps API request count low (e.g. 27 min = 3 requests instead of 19)
+    const chunkSec = Number.isFinite(requestedChunkSec)
+      ? Math.max(60, Math.min(900, Math.round(requestedChunkSec)))
+      : 600;
+    const rawModel = String(req.body?.model || 'gemini-3.5-flash-lite').trim();
+    const allowedModels = new Set(['gemini-3.5-flash-lite', 'gemini-helium', 'gemini-3.5-transcribe']);
+    const selectedModel = allowedModels.has(rawModel) ? rawModel : 'gemini-3.5-flash-lite';
+    const shouldResume = req.body?.resume !== false;
+
+    if (!audioPath || !fs.existsSync(audioPath)) {
+      res.status(400).json({ error: 'Extracted audio file not found on server.' });
+      return;
+    }
+    // Restrict access strictly to our surgery work dir
+    const resolvedAudio = path.resolve(audioPath);
+    if (!resolvedAudio.startsWith(SURGERY_WORK_DIR)) {
+      res.status(403).json({ error: 'Invalid audio file path.' });
+      return;
+    }
+
+    // Stream SSE events so long recordings (20-90+ min) never hit HTTP proxy timeouts
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    let clientClosed = false;
+    res.on('close', () => {
+      if (!res.writableEnded) clientClosed = true;
+    });
+
+    const sendEvent = (event: string, data: Record<string, unknown>) => {
+      if (clientClosed || res.writableEnded) return;
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    const heartbeat = setInterval(() => {
+      if (!clientClosed && !res.writableEnded) {
+        res.write(': keepalive\n\n');
+      }
+    }, 10_000);
+
+    const probeDuration = (filePath: string): Promise<number> =>
+      new Promise<number>((resolve) => {
+        const p = spawn('ffprobe', [
+          '-v', 'error', '-show_entries', 'format=duration',
+          '-of', 'default=noprint_wrappers=1:nokey=1', filePath,
+        ]);
+        let out = '';
+        p.stdout.on('data', (d) => { out += d; });
+        p.on('close', () => resolve(Number.parseFloat(out.trim()) || 0));
+        p.on('error', () => resolve(0));
+      });
+
+    const fmtClock = (sec: number): string => {
+      const s = Math.max(0, Math.floor(sec));
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      return `${m}:${String(r).padStart(2, '0')}`;
+    };
+
+    const tempChunkDir = path.join(path.dirname(resolvedAudio), `_tx_chunks_${Date.now().toString(36)}`);
+    try {
+      sendEvent('progress', { message: 'Probing audio duration & detecting silences…', percent: 3, wordsSoFar: 0 });
+      const totalDur = await probeDuration(resolvedAudio);
+
+      // Detect silence intervals via FFmpeg silencedetect (matching pydub detect_silence params)
+      const silenceStderr = await new Promise<string>((resolve) => {
+        const minSec = (minSilenceLen / 1000).toFixed(3);
+        const p = spawn('ffmpeg', [
+          '-hide_banner', '-i', resolvedAudio,
+          '-af', `silencedetect=noise=${silenceThreshold}dB:d=${minSec}`,
+          '-f', 'null', '-',
+        ]);
+        let errOut = '';
+        p.stderr.on('data', (d) => { errOut += d; });
+        p.on('close', () => resolve(errOut));
+        p.on('error', () => resolve(''));
+      });
+      const silenceIntervals = parseFfmpegSilenceDetect(silenceStderr, totalDur);
+
+      const ext = path.extname(resolvedAudio).toLowerCase() || '.m4a';
+      const mimeMap: Record<string, string> = {
+        '.m4a': 'audio/mp4',
+        '.mp3': 'audio/mpeg',
+        '.wav': 'audio/wav',
+        '.ogg': 'audio/ogg',
+        '.opus': 'audio/ogg',
+        '.flac': 'audio/flac',
+        '.aac': 'audio/mp4',
+      };
+
+      type ChunkSpec = { filePath: string; offsetSec: number; durationSec: number; mimeType: string };
+      const chunks: ChunkSpec[] = [];
+
+      if (totalDur <= chunkSec + 5) {
+        const stat = await fsp.stat(resolvedAudio);
+        if (stat.size <= 20 * 1024 * 1024) {
+          chunks.push({
+            filePath: resolvedAudio,
+            offsetSec: 0,
+            durationSec: totalDur,
+            mimeType: mimeMap[ext] || 'audio/mp4',
+          });
+        }
+      }
+
+      if (chunks.length === 0) {
+        await fsp.mkdir(tempChunkDir, { recursive: true });
+        sendEvent('progress', {
+          message: `Splitting ${fmtClock(totalDur)} audio into ${chunkSec}s lossless chunks…`,
+          percent: 6,
+          wordsSoFar: 0,
+        });
+
+        let chunkExt = ext === '.aac' ? '.m4a' : ext;
+        let splitPattern = path.join(tempChunkDir, `chunk_%03d${chunkExt}`);
+        let splitCode = await new Promise<number>((resolve) => {
+          const p = spawn('ffmpeg', [
+            '-hide_banner', '-loglevel', 'error', '-y',
+            '-i', resolvedAudio,
+            '-f', 'segment', '-segment_time', String(chunkSec),
+            '-reset_timestamps', '1',
+            '-c:a', 'copy',
+            splitPattern,
+          ]);
+          p.on('close', (c) => resolve(c ?? 1));
+          p.on('error', () => resolve(1));
+        });
+
+        let chunkFiles = (await fsp.readdir(tempChunkDir)).filter((f) => f.startsWith('chunk_')).sort();
+        if (splitCode !== 0 || chunkFiles.length === 0) {
+          // Fallback lightweight mono AAC chunks if container refuses -c:a copy segmenting
+          for (const oldFile of chunkFiles) {
+            await fsp.rm(path.join(tempChunkDir, oldFile), { force: true });
+          }
+          chunkExt = '.m4a';
+          splitPattern = path.join(tempChunkDir, `chunk_%03d${chunkExt}`);
+          splitCode = await new Promise<number>((resolve) => {
+            const p = spawn('ffmpeg', [
+              '-hide_banner', '-loglevel', 'error', '-y',
+              '-i', resolvedAudio,
+              '-f', 'segment', '-segment_time', String(chunkSec),
+              '-reset_timestamps', '1',
+              '-ac', '1', '-c:a', 'aac', '-b:a', '64k',
+              splitPattern,
+            ]);
+            p.on('close', (c) => resolve(c ?? 1));
+            p.on('error', () => resolve(1));
+          });
+          chunkFiles = (await fsp.readdir(tempChunkDir)).filter((f) => f.startsWith('chunk_')).sort();
+          if (splitCode !== 0 || chunkFiles.length === 0) {
+            throw new Error('Could not split long audio into chunks for Gemini transcription.');
+          }
+        }
+
+        let offset = 0;
+        for (const f of chunkFiles) {
+          const fp = path.join(tempChunkDir, f);
+          const d = await probeDuration(fp);
+          chunks.push({
+            filePath: fp,
+            offsetSec: offset,
+            durationSec: d > 0 ? d : chunkSec,
+            mimeType: mimeMap[chunkExt] || 'audio/mp4',
+          });
+          offset += d > 0 ? d : chunkSec;
+        }
+      }
+
+      const checkpointPath = resolvedAudio.replace(/\.[^.]+$/, '') + '_tx_checkpoint.json';
+      let allRawWords: Array<{ word: string; start: number; end: number }> = [];
+      let startChunkIndex = 0;
+
+      if (shouldResume && fs.existsSync(checkpointPath)) {
+        try {
+          const cp = JSON.parse(await fsp.readFile(checkpointPath, 'utf8')) as {
+            model?: string;
+            chunkSec?: number;
+            nextChunkIndex?: number;
+            rawWords?: Array<{ word: string; start: number; end: number }>;
+          };
+          if (
+            cp.model === selectedModel &&
+            cp.chunkSec === chunkSec &&
+            Number.isInteger(cp.nextChunkIndex) &&
+            (cp.nextChunkIndex as number) > 0 &&
+            (cp.nextChunkIndex as number) < chunks.length &&
+            Array.isArray(cp.rawWords)
+          ) {
+            allRawWords = cp.rawWords;
+            startChunkIndex = cp.nextChunkIndex as number;
+            sendEvent('progress', {
+              message: `Resuming from saved checkpoint at chunk ${startChunkIndex + 1}/${chunks.length} (${allRawWords.length} words saved)…`,
+              percent: 8 + Math.round((startChunkIndex / chunks.length) * 88),
+              chunkIndex: startChunkIndex + 1,
+              chunkCount: chunks.length,
+              wordsSoFar: allRawWords.length,
+            });
+          }
+        } catch {
+          // ignore unreadable checkpoint
+        }
+      }
+
+      const alignPlainTextToChunk = (
+        text: string,
+        offsetSec: number,
+        durationSec: number,
+      ): Array<{ word: string; start: number; end: number }> => {
+        const tokens = text
+          .replace(/\s+/g, ' ')
+          .trim()
+          .split(' ')
+          .filter(Boolean);
+        if (tokens.length === 0) return [];
+        const chunkEnd = offsetSec + durationSec;
+        const localSilences = silenceIntervals
+          .filter(([s, e]) => e > offsetSec && s < chunkEnd)
+          .map(([s, e]) => [Math.max(offsetSec, s), Math.min(chunkEnd, e)] as [number, number])
+          .sort((a, b) => a[0] - b[0]);
+        const speechWindows: Array<[number, number]> = [];
+        let cursor = offsetSec;
+        for (const [s, e] of localSilences) {
+          if (s - cursor > 0.08) speechWindows.push([cursor, s]);
+          cursor = Math.max(cursor, e);
+        }
+        if (chunkEnd - cursor > 0.08) speechWindows.push([cursor, chunkEnd]);
+        if (speechWindows.length === 0) speechWindows.push([offsetSec, chunkEnd]);
+        const totalSpeech = speechWindows.reduce((acc, [s, e]) => acc + (e - s), 0) || durationSec;
+        const mapSpeechPos = (pos: number): number => {
+          let rem = Math.max(0, Math.min(totalSpeech, pos));
+          for (const [s, e] of speechWindows) {
+            const len = e - s;
+            if (rem <= len) return s + rem;
+            rem -= len;
+          }
+          return chunkEnd;
+        };
+        const weights = tokens.map((w) => Math.max(1, w.length));
+        const totalWeight = weights.reduce((a, b) => a + b, 0) || 1;
+        let accWeight = 0;
+        return tokens.map((word, idx) => {
+          const st = mapSpeechPos((accWeight / totalWeight) * totalSpeech);
+          accWeight += weights[idx];
+          const en = Math.max(st + 0.04, mapSpeechPos((accWeight / totalWeight) * totalSpeech));
+          return {
+            word,
+            start: Number((st - offsetSec).toFixed(3)),
+            end: Number((en - offsetSec).toFixed(3)),
+          };
+        });
+      };
+
+      const isRateLimitError = (err: unknown): boolean => {
+        const msg = err instanceof Error ? err.message : String(err);
+        return /\b429\b|rate limit|resource_exhausted|quota/i.test(msg);
+      };
+
+      for (let i = startChunkIndex; i < chunks.length; i += 1) {
+        if (clientClosed) {
+          throw new Error('Transcription cancelled by client.');
+        }
+        const chunk = chunks[i];
+        const rangeLabel = `${fmtClock(chunk.offsetSec)}–${fmtClock(chunk.offsetSec + chunk.durationSec)}`;
+        const basePct = 8 + Math.round((i / chunks.length) * 88);
+        sendEvent('progress', {
+          message: `[${selectedModel}] Transcribing chunk ${i + 1}/${chunks.length} (${rangeLabel})…`,
+          percent: basePct,
+          chunkIndex: i + 1,
+          chunkCount: chunks.length,
+          wordsSoFar: allRawWords.length,
+        });
+
+        const chunkBuf = await fsp.readFile(chunk.filePath);
+        const transcribeChunkOnce = async (): Promise<Array<{ word: string; start: number; end: number }>> => {
+          if (selectedModel === 'gemini-3.5-transcribe') {
+            const interaction = await audioAi.interactions.create({
+              model: 'gemini-3.5-transcribe',
+              input: [
+                {
+                  type: 'audio',
+                  data: chunkBuf.toString('base64'),
+                  mime_type: chunk.mimeType as 'audio/mp4' | 'audio/mpeg' | 'audio/wav' | 'audio/ogg' | 'audio/flac',
+                },
+                {
+                  type: 'text',
+                  text: `Transcribe this audio verbatim in language="${language}". Preserve punctuation.`,
+                },
+              ],
+              store: false,
+            });
+            const plain = interaction.output_text?.trim() || '';
+            return alignPlainTextToChunk(plain, chunk.offsetSec, chunk.durationSec);
+          }
+
+          const interaction = await geminiAi.interactions.create({
+            model: selectedModel,
+            system_instruction:
+              'You are a precision word-level ASR engine replacing Whisper large-v3. Transcribe the speech accurately in the requested language and return exact word-level start/end timestamps in seconds RELATIVE TO THIS CLIP (starting at 0.0). Preserve punctuation marks on words. Return ONLY valid JSON matching the schema.',
+            generation_config: {
+              thinking_level: 'minimal',
+            },
+            input: [
+              {
+                type: 'audio',
+                data: chunkBuf.toString('base64'),
+                mime_type: chunk.mimeType as 'audio/mp4' | 'audio/mpeg' | 'audio/wav' | 'audio/ogg' | 'audio/flac',
+              },
+              {
+                type: 'text',
+                text: `Transcribe this audio clip in language="${language}" (clip length ~${chunk.durationSec.toFixed(2)}s). Output every spoken word in order with start and end seconds relative to 0.0.`,
+              },
+            ],
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'object',
+                properties: {
+                  words: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        word: { type: 'string' },
+                        start: { type: 'number' },
+                        end: { type: 'number' },
+                      },
+                      required: ['word', 'start', 'end'],
+                    },
+                  },
+                },
+                required: ['words'],
+              },
+            },
+            store: false,
+          });
+          const parsed = JSON.parse(extractInteractionJsonText(interaction)) as {
+            words?: Array<{ word: string; start: number; end: number }>;
+          };
+          return Array.isArray(parsed.words) ? parsed.words : [];
+        };
+
+        let chunkWords: Array<{ word: string; start: number; end: number }> = [];
+        try {
+          chunkWords = await transcribeChunkOnce();
+        } catch (firstErr) {
+          // Never retry 429 rate-limit errors — save progress and fail fast immediately
+          if (clientClosed || isRateLimitError(firstErr)) {
+            throw firstErr;
+          }
+          sendEvent('progress', {
+            message: `Retrying chunk ${i + 1}/${chunks.length} (${rangeLabel})…`,
+            percent: basePct,
+            chunkIndex: i + 1,
+            chunkCount: chunks.length,
+            wordsSoFar: allRawWords.length,
+          });
+          await new Promise((r) => setTimeout(r, 1500));
+          chunkWords = await transcribeChunkOnce();
+        }
+
+        for (const w of chunkWords) {
+          const text = String(w.word || '').trim();
+          if (!text) continue;
+          const relStart = Math.max(0, Math.min(chunk.durationSec, Number(w.start) || 0));
+          const relEnd = Math.max(relStart + 0.02, Math.min(chunk.durationSec + 0.1, Number(w.end) || relStart + 0.15));
+          allRawWords.push({
+            word: text,
+            start: Number((chunk.offsetSec + relStart).toFixed(3)),
+            end: Number((chunk.offsetSec + relEnd).toFixed(3)),
+          });
+        }
+
+        // Persist checkpoint after each completed chunk so a later 429 never loses work
+        if (chunks.length > 1 && i + 1 < chunks.length) {
+          await fsp.writeFile(
+            checkpointPath,
+            JSON.stringify({
+              model: selectedModel,
+              chunkSec,
+              nextChunkIndex: i + 1,
+              chunkCount: chunks.length,
+              rawWords: allRawWords,
+            }),
+            'utf8',
+          );
+        }
+      }
+
+      const transcription = buildTranscriptionJson({
+        audioPath: resolvedAudio,
+        rawWords: allRawWords,
+        silenceIntervals,
+      });
+
+      const jsonPath = resolvedAudio.replace(/\.[^.]+$/, '') + '_transcription.json';
+      await fsp.writeFile(jsonPath, JSON.stringify(transcription, null, 4), 'utf8');
+      await fsp.rm(checkpointPath, { force: true }).catch(() => undefined);
+      sendEvent('complete', {
+        ok: true,
+        transcription,
+        jsonPath,
+        chunkCount: chunks.length,
+        durationSec: totalDur,
+        model: selectedModel,
+      });
+    } catch (err) {
+      sendEvent('error', {
+        message: err instanceof Error ? err.message : 'Gemini transcription failed.',
+      });
+    } finally {
+      clearInterval(heartbeat);
+      await fsp.rm(tempChunkDir, { recursive: true, force: true }).catch(() => undefined);
+      if (!res.writableEnded) res.end();
+    }
+  });
+
+  // 2c) Surgery: Local CPU Whisper transcription (quantized ONNX via @huggingface/transformers — zero pip, zero GPU, zero API quota)
+  app.post('/api/surgery/transcribe-local', express.json({ limit: '2mb' }), async (req, res) => {
+    const audioPath = String(req.body?.audioPath || '').trim();
+    const language = String(req.body?.language || 'fa').trim().toLowerCase() || 'fa';
+    const silenceThreshold = Number.isFinite(Number(req.body?.silenceThreshold))
+      ? Number(req.body.silenceThreshold)
+      : -40;
+    const minSilenceLen = Math.max(10, Number(req.body?.minSilenceLen) || 30);
+    const requestedSize = String(req.body?.modelSize || 'small').trim().toLowerCase();
+
+    const MODEL_MAP: Record<string, { repo: string; label: string }> = {
+      tiny: { repo: 'onnx-community/whisper-tiny', label: 'Whisper tiny (~40 MB)' },
+      base: { repo: 'onnx-community/whisper-base', label: 'Whisper base (~75 MB)' },
+      small: { repo: 'onnx-community/whisper-small', label: 'Whisper small (~240 MB)' },
+      medium: { repo: 'onnx-community/whisper-medium', label: 'Whisper medium (~770 MB)' },
+      'large-v2': { repo: 'Xenova/whisper-large-v2', label: 'Whisper large-v2 (~1.5 GB)' },
+      'large-v3-turbo': { repo: 'onnx-community/whisper-large-v3-turbo', label: 'Whisper large-v3-turbo (~800 MB)' },
+    };
+    const chosen = MODEL_MAP[requestedSize] || MODEL_MAP.small;
+
+    // Map ISO 639-1 code to Whisper full language name when common
+    const LANG_MAP: Record<string, string> = {
+      fa: 'persian',
+      en: 'english',
+      ar: 'arabic',
+      tr: 'turkish',
+      de: 'german',
+      fr: 'french',
+      es: 'spanish',
+      ru: 'russian',
+      ur: 'urdu',
+      hi: 'hindi',
+    };
+    const whisperLang = LANG_MAP[language] || language;
+
+    if (!audioPath || !fs.existsSync(audioPath)) {
+      res.status(400).json({ error: 'Extracted audio file not found on server.' });
+      return;
+    }
+    const resolvedAudio = path.resolve(audioPath);
+    if (!resolvedAudio.startsWith(SURGERY_WORK_DIR)) {
+      res.status(403).json({ error: 'Invalid audio file path.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    let clientClosed = false;
+    res.on('close', () => {
+      if (!res.writableEnded) clientClosed = true;
+    });
+
+    const sendEvent = (event: string, data: Record<string, unknown>) => {
+      if (clientClosed || res.writableEnded) return;
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    const heartbeat = setInterval(() => {
+      if (!clientClosed && !res.writableEnded) {
+        res.write(': keepalive\n\n');
+      }
+    }, 10_000);
+
+    const fmtClock = (sec: number): string => {
+      const s = Math.max(0, Math.floor(sec));
+      return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+    };
+
+    try {
+      sendEvent('progress', {
+        message: `Loading ${chosen.label} locally on CPU (first run downloads model)…`,
+        percent: 4,
+      });
+
+      const { pipeline, env } = await import('@huggingface/transformers');
+      env.cacheDir = path.join(process.cwd(), '.cache', 'whisper');
+      env.allowLocalModels = true;
+
+      let lastPctReport = 0;
+      const onProgress = (info: { status?: string; file?: string; progress?: number }) => {
+        if (info?.status === 'progress' && typeof info.progress === 'number') {
+          const pct = Math.round(info.progress);
+          if (pct - lastPctReport >= 10 || pct === 100) {
+            lastPctReport = pct;
+            sendEvent('progress', {
+              message: `Downloading ${info.file || chosen.label} (${pct}%)…`,
+              percent: Math.min(25, 4 + Math.round(pct * 0.2)),
+            });
+          }
+        }
+      };
+
+      const transcriber = await pipeline('automatic-speech-recognition', chosen.repo, {
+        dtype: 'q8',
+        progress_callback: onProgress,
+      });
+
+      sendEvent('progress', {
+        message: 'Detecting silences & decoding 16 kHz mono PCM on server…',
+        percent: 26,
+      });
+
+      const totalDur = await new Promise<number>((resolve) => {
+        const p = spawn('ffprobe', [
+          '-v', 'error', '-show_entries', 'format=duration',
+          '-of', 'default=noprint_wrappers=1:nokey=1', resolvedAudio,
+        ]);
+        let out = '';
+        p.stdout.on('data', (d) => { out += d; });
+        p.on('close', () => resolve(Number.parseFloat(out.trim()) || 0));
+        p.on('error', () => resolve(0));
+      });
+
+      const silenceStderr = await new Promise<string>((resolve) => {
+        const minSec = (minSilenceLen / 1000).toFixed(3);
+        const p = spawn('ffmpeg', [
+          '-hide_banner', '-i', resolvedAudio,
+          '-af', `silencedetect=noise=${silenceThreshold}dB:d=${minSec}`,
+          '-f', 'null', '-',
+        ]);
+        let errOut = '';
+        p.stderr.on('data', (d) => { errOut += d; });
+        p.on('close', () => resolve(errOut));
+        p.on('error', () => resolve(''));
+      });
+      const silenceIntervals = parseFfmpegSilenceDetect(silenceStderr, totalDur);
+
+      const pcmBuf = await new Promise<Buffer>((resolve, reject) => {
+        const p = spawn('ffmpeg', [
+          '-hide_banner', '-loglevel', 'error',
+          '-i', resolvedAudio,
+          '-f', 'f32le', '-acodec', 'pcm_f32le',
+          '-ac', '1', '-ar', '16000',
+          'pipe:1',
+        ]);
+        const parts: Buffer[] = [];
+        let errOut = '';
+        p.stdout.on('data', (d: Buffer) => parts.push(d));
+        p.stderr.on('data', (d) => { errOut += d; });
+        p.on('close', (code) => {
+          if (code === 0) resolve(Buffer.concat(parts));
+          else reject(new Error(errOut.trim() || `FFmpeg PCM decode failed (exit ${code})`));
+        });
+        p.on('error', reject);
+      });
+
+      const sampleRate = 16000;
+      const sampleCount = Math.floor(pcmBuf.byteLength / 4);
+      const pcm = new Float32Array(
+        pcmBuf.buffer.slice(pcmBuf.byteOffset, pcmBuf.byteOffset + sampleCount * 4),
+      );
+
+      const windowSec = 30;
+      const windowSamples = windowSec * sampleRate;
+      const totalWindows = Math.max(1, Math.ceil(pcm.length / windowSamples));
+      const allRawWords: Array<{ word: string; start: number; end: number }> = [];
+
+      for (let i = 0; i < totalWindows; i += 1) {
+        if (clientClosed) {
+          throw new Error('Local Whisper transcription cancelled.');
+        }
+        const sIdx = i * windowSamples;
+        const eIdx = Math.min(pcm.length, sIdx + windowSamples);
+        const slice = pcm.subarray(sIdx, eIdx);
+        if (slice.length < 1600) continue;
+        const offsetSec = sIdx / sampleRate;
+        const winDur = slice.length / sampleRate;
+        const pct = 28 + Math.round((i / totalWindows) * 68);
+        sendEvent('progress', {
+          message: `[Local Whisper ${requestedSize}] ${i + 1}/${totalWindows} (${fmtClock(offsetSec)}–${fmtClock(offsetSec + winDur)}) · ${allRawWords.length} words`,
+          percent: pct,
+        });
+
+        const output = (await transcriber(slice, {
+          language: whisperLang,
+          task: 'transcribe',
+          return_timestamps: 'word',
+        })) as {
+          text?: string;
+          chunks?: Array<{ text?: string; timestamp?: [number | null, number | null] }>;
+        };
+
+        if (Array.isArray(output?.chunks) && output.chunks.length > 0) {
+          for (const ch of output.chunks) {
+            const word = String(ch.text || '').trim();
+            if (!word) continue;
+            const rs = Math.max(0, Number(ch.timestamp?.[0] ?? 0) || 0);
+            const re = Math.max(rs + 0.04, Number(ch.timestamp?.[1] ?? rs + 0.18) || rs + 0.18);
+            allRawWords.push({
+              word,
+              start: Number((offsetSec + Math.min(winDur, rs)).toFixed(3)),
+              end: Number((offsetSec + Math.min(winDur + 0.05, re)).toFixed(3)),
+            });
+          }
+        } else if (typeof output?.text === 'string' && output.text.trim()) {
+          const toks = output.text.trim().split(/\s+/).filter(Boolean);
+          const step = winDur / Math.max(1, toks.length);
+          toks.forEach((word, ti) => {
+            allRawWords.push({
+              word,
+              start: Number((offsetSec + ti * step).toFixed(3)),
+              end: Number((offsetSec + (ti + 1) * step).toFixed(3)),
+            });
+          });
+        }
+      }
+
+      const transcription = buildTranscriptionJson({
+        audioPath: resolvedAudio,
+        rawWords: allRawWords,
+        silenceIntervals,
+      });
+      const jsonPath = resolvedAudio.replace(/\.[^.]+$/, '') + '_transcription.json';
+      await fsp.writeFile(jsonPath, JSON.stringify(transcription, null, 4), 'utf8');
+
+      sendEvent('complete', {
+        ok: true,
+        transcription,
+        jsonPath,
+        chunkCount: totalWindows,
+        durationSec: totalDur,
+        model: `local-whisper-${requestedSize}`,
+      });
+    } catch (err) {
+      sendEvent('error', {
+        message: err instanceof Error ? err.message : 'Local Whisper transcription failed.',
+      });
+    } finally {
+      clearInterval(heartbeat);
+      if (!res.writableEnded) res.end();
+    }
+  });
+
+  // 3) Surgery: Deep topic comprehension -> scattered non-linear clips JSON
+  app.post('/api/surgery/comprehend', express.json({ limit: '8mb' }), async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(500).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
+        return;
+      }
+      const rawJson = String(req.body?.transcriptionJsonText || '').trim();
+      const sourceVideo = String(req.body?.sourceVideo || 'source.mp4').trim();
+      const fps = Number(req.body?.fps) || 30;
+      if (!rawJson) {
+        res.status(400).json({ error: 'Provide transcription JSON first.' });
+        return;
+      }
+      const dl = await readDeepLearningFile();
+      const interaction = await geminiAi.interactions.create({
+        model: 'gemini-helium',
+        system_instruction: [
+          'You are a senior documentary & long-form video editor auditing a speech transcription JSON.',
+          'Discover TRUE, rich, self-contained topics — NOT shallow hype clips.',
+          'CRITICAL: Related statements on the same topic may be SCATTERED across different timestamps (if the speaker went off-topic and returned later). Group scattered segments together in logical order under one topic.',
+          'Snap every segment start/end to clean pause/silence boundaries so there are zero mid-sentence cuts.',
+          'Perform entry_check (first line works cold) and exit_check (last line lands on a takeaway/resolution).',
+          dl.comprehensionGuidelines.length > 0
+            ? `LEARNED COMPREHENSION RULES (DeepLearning.json):\n- ${dl.comprehensionGuidelines.join('\n- ')}`
+            : '',
+          'Return ONLY valid JSON matching the schema.',
+        ].filter(Boolean).join('\n'),
+        input: `SOURCE_VIDEO: ${sourceVideo}\nFPS: ${fps}\nTRANSCRIPTION_JSON:\n${rawJson.slice(0, 120000)}`,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              source_video: { type: 'string' },
+              fps: { type: 'number' },
+              recommended_order: { type: 'array', items: { type: 'string' } },
+              notes: { type: 'string' },
+              topics: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    folder_name: { type: 'string' },
+                    title_en: { type: 'string' },
+                    title_fa: { type: 'string' },
+                    thesis_one_line: { type: 'string' },
+                    entry_check: { type: 'string' },
+                    exit_check: { type: 'string' },
+                    segments: {
+                      type: 'array',
+                      items: {
+                        type: 'object',
+                        properties: {
+                          seg_id: { type: 'string' },
+                          start: { type: 'number' },
+                          end: { type: 'number' },
+                          role: { type: 'string', enum: ['setup', 'core', 'payoff', 'callback'] },
+                          include_in_merge: { type: 'boolean' },
+                          text_preview: { type: 'string' },
+                        },
+                        required: ['seg_id', 'start', 'end', 'role', 'include_in_merge'],
+                      },
+                    },
+                  },
+                  required: ['folder_name', 'title_en', 'thesis_one_line', 'segments'],
+                },
+              },
+            },
+            required: ['source_video', 'topics'],
+          },
+        },
+        store: false,
+      });
+      const plan = JSON.parse(extractInteractionJsonText(interaction));
+      res.json({ ok: true, plan });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Comprehension failed.' });
+    }
+  });
+
+  // 4) Surgery: Records.json & DeepLearning.json
+  app.get('/api/surgery/learning', async (_req, res) => {
+    const [records, deepLearning] = await Promise.all([
+      readRecordsFile(),
+      readDeepLearningFile(),
+    ]);
+    res.json({ ok: true, records, deepLearning });
+  });
+
+  app.post('/api/surgery/feedback', express.json({ limit: '4mb' }), async (req, res) => {
+    try {
+      const category = String(req.body?.category || 'general') as SurgeryRecordEntry['category'];
+      const rating = (req.body?.rating === 'bad' || req.body?.rating === 'mixed'
+        ? req.body.rating
+        : 'good') as SurgeryRecordEntry['rating'];
+      const feedback = String(req.body?.feedback || '').trim();
+      const oneGoSnippet = typeof req.body?.oneGoSnippet === 'string' ? req.body.oneGoSnippet : '';
+      if (!feedback) {
+        res.status(400).json({ error: 'Feedback text is required.' });
+        return;
+      }
+      const extractedParams = oneGoSnippet ? parseOneGoSnippetSummary(oneGoSnippet) : {};
+      const entry: SurgeryRecordEntry = {
+        id: `rec_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        createdAt: new Date().toISOString(),
+        category,
+        rating,
+        feedback,
+        extractedParams,
+        snippetPreview: oneGoSnippet ? oneGoSnippet.slice(0, 240) : undefined,
+      };
+      const records = [entry, ...(await readRecordsFile())].slice(0, 500);
+      await fsp.mkdir(STYLES_DIR, { recursive: true });
+      await fsp.writeFile(SURGERY_RECORDS_PATH, JSON.stringify(records, null, 2), 'utf8');
+
+      const prevDl = await readDeepLearningFile();
+      const deepLearning = await synthesizeDeepLearningWithGemini(records, prevDl);
+      res.json({ ok: true, record: entry, records, deepLearning });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save feedback and evolve DeepLearning.json.' });
+    }
+  });
+
+  app.post('/api/surgery/resynthesize', express.json({ limit: '1mb' }), async (_req, res) => {
+    try {
+      const records = await readRecordsFile();
+      const prevDl = await readDeepLearningFile();
+      const deepLearning = await synthesizeDeepLearningWithGemini(records, prevDl);
+      res.json({ ok: true, deepLearning });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to re-synthesize DeepLearning.json.' });
     }
   });
 
@@ -3810,6 +5105,160 @@ async function startServer() {
     } catch (err) {
       const status = (err as { status?: number })?.status;
       const msg = err instanceof Error ? err.message : 'Failed to generate AI music dynamics curve.';
+      if (status === 403 || msg.includes('PERMISSION_DENIED') || msg.includes('API_KEY_INVALID')) {
+        res.status(403).json({ error: 'Gemini API key error. Check GEMINI_API_KEY in Settings > Secrets.' });
+        return;
+      }
+      if (status === 429 || msg.includes('RESOURCE_EXHAUSTED')) {
+        res.status(429).json({ error: 'Gemini quota limit reached. Wait a moment and retry.' });
+        return;
+      }
+      res.status(502).json({ error: msg });
+    }
+  });
+
+  app.post('/api/ai/editor-suggest', express.json({ limit: '10mb' }), async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY || !process.env.GEMINI_API_KEY.trim()) {
+        res.status(503).json({
+          error: 'GEMINI_API_KEY is not configured on the server. Set it in Settings > Secrets.',
+        });
+        return;
+      }
+
+      const goalPrompt = typeof req.body?.goalPrompt === 'string' ? req.body.goalPrompt.trim() : '';
+      const memoryPrompt = typeof req.body?.memoryPrompt === 'string' ? req.body.memoryPrompt.trim() : '';
+      const ctx = (req.body?.context && typeof req.body.context === 'object')
+        ? (req.body.context as {
+            durationSec?: number;
+            currentTime?: number;
+            styleName?: string;
+            videoZoom?: number;
+            bgMusicName?: string;
+            srtText?: string;
+            faceCutTimes?: number[];
+            existingMarkers?: Array<{ timeSec: number; tag: string }>;
+            availableTransitions?: Array<{
+              name: string;
+              tag: string;
+              effectKind?: string;
+              durationSec: number;
+              description: string;
+              aiDescription?: string;
+            }>;
+          })
+        : {};
+
+      const durationSec = Math.max(1, Number(ctx.durationSec) || 10);
+      const transitionsList = Array.isArray(ctx.availableTransitions) ? ctx.availableTransitions : [];
+      const availableTags = transitionsList.map((t) => String(t.tag || '')).filter(Boolean);
+      const deepLearning = await readDeepLearningFile();
+
+      const inputParts: Array<
+        | { type: 'text'; text: string }
+        | { type: 'image'; data: string; mime_type: 'image/jpeg' | 'image/png' }
+      > = [];
+
+      const rawImg = typeof req.body?.previewImageDataUrl === 'string' ? req.body.previewImageDataUrl.trim() : '';
+      const imgMatch = rawImg.match(/^data:(image\/(?:png|jpeg));base64,([A-Za-z0-9+/=]+)$/);
+      if (imgMatch && imgMatch[2].length <= 6 * 1024 * 1024) {
+        inputParts.push({
+          type: 'image',
+          data: imgMatch[2],
+          mime_type: imgMatch[1] as 'image/png' | 'image/jpeg',
+        });
+      }
+
+      inputParts.push({
+        type: 'text',
+        text: [
+          'You are a senior short-form video editor reviewing the attached live preview frame and project timeline.',
+          `User focus: ${goalPrompt || 'Suggest high-retention transitions, overlays, speaker face zooms with exact speeds, pacing cuts, and framing/audio improvements.'}`,
+          '',
+          `PROJECT CONTEXT:`,
+          `- Duration: ${durationSec.toFixed(2)}s (current playhead: ${(Number(ctx.currentTime) || 0).toFixed(2)}s)`,
+          `- Active style: ${ctx.styleName || 'Default'}`,
+          `- Current speaker zoom: ${Number(ctx.videoZoom || 1).toFixed(2)}x`,
+          `- Background music: ${ctx.bgMusicName || 'None'}`,
+          `- Face-track scene cuts (s): ${Array.isArray(ctx.faceCutTimes) && ctx.faceCutTimes.length ? ctx.faceCutTimes.map((t) => Number(t).toFixed(2)).join(', ') : 'None provided'}`,
+          `- Existing transition markers: ${Array.isArray(ctx.existingMarkers) && ctx.existingMarkers.length ? ctx.existingMarkers.map((m) => `${m.tag} @ ${Number(m.timeSec).toFixed(2)}s`).join(', ') : 'None'}`,
+          `- Available Effects Library (Transitions + Overlays with AI-native specs): ${
+            transitionsList.length
+              ? transitionsList
+                  .map((t) => `[${(t.effectKind || 'transition').toUpperCase()}] ${t.tag} (${t.name}, ${t.durationSec}s) -> ${t.aiDescription ? t.aiDescription : t.description}`)
+                  .join(' | ')
+              : '#Bokeh'
+          }`,
+          ctx.srtText ? `\nSUBTITLE SRT:\n${String(ctx.srtText).slice(0, 6000)}` : '\nSUBTITLE SRT: (empty)',
+          '',
+          memoryPrompt || 'No prior user feedback yet.',
+          deepLearning.version > 0
+            ? `\nGLOBAL DEEP LEARNING (DeepLearning.json v${deepLearning.version}):\n${deepLearning.summaryPromptBlock}\n${deepLearning.editingGuidelines.map((g) => `- ${g}`).join('\n')}`
+            : '',
+          '',
+          'Return 4 to 8 actionable, timestamped edits covering exact transition/overlay tags (use exact tags from the Effects Library), speaker zoom targets & speeds (slow/medium/snappy/instant), pacing, framing, audio, or subtitle polish. Avoid duplicating existing markers. Return ONLY valid JSON matching the schema.',
+        ].join('\n'),
+      });
+
+      const interaction = await geminiAi.interactions.create({
+        model: 'gemini-helium',
+        system_instruction:
+          'You are a master video editor who adapts to user feedback memory. Always cite exact timestamps within the video duration and exact saved transition tags (e.g. #Bokeh). Return ONLY valid JSON.',
+        input: inputParts,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              editor_summary: { type: 'string' },
+              suggestions: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    time_sec: { type: 'number' },
+                    end_sec: { type: 'number' },
+                    category: {
+                      type: 'string',
+                      enum: ['transition', 'zoom', 'pacing', 'audio', 'framing', 'subtitle'],
+                    },
+                    title: { type: 'string' },
+                    action: { type: 'string' },
+                    reason: { type: 'string' },
+                    priority: {
+                      type: 'string',
+                      enum: ['high', 'medium', 'low'],
+                    },
+                    transition_tag: { type: 'string' },
+                    zoom_target: { type: 'number' },
+                    zoom_speed: {
+                      type: 'string',
+                      enum: ['slow', 'medium', 'snappy', 'instant'],
+                    },
+                  },
+                  required: ['time_sec', 'category', 'title', 'action', 'reason', 'priority'],
+                },
+              },
+            },
+            required: ['editor_summary', 'suggestions'],
+          },
+        },
+        generation_config: {
+          thinking_level: 'low',
+        },
+        store: false,
+      });
+
+      const normalized = normalizeAiEditorSuggestions(
+        interaction.output_text ?? '{}',
+        availableTags.length ? availableTags : ['#Bokeh'],
+        durationSec,
+      );
+      res.json({ ok: true, ...normalized });
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      const msg = err instanceof Error ? err.message : 'Ai-Editor request failed.';
       if (status === 403 || msg.includes('PERMISSION_DENIED') || msg.includes('API_KEY_INVALID')) {
         res.status(403).json({ error: 'Gemini API key error. Check GEMINI_API_KEY in Settings > Secrets.' });
         return;

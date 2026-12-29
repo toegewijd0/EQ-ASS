@@ -118,6 +118,26 @@ import {
 } from './ShortsTemplateInspector';
 import { TimelineEditor } from './TimelineEditor';
 import type { AppliedBgMusicSelection, AppliedBgSelection } from './BgFootageModal';
+import type {
+  AiEditorMemoryStore,
+  AiEditorSuggestion,
+  SavedTransitionPreset,
+  TimelineTransitionMarker,
+} from '../types/transitions';
+import {
+  BUILT_IN_TRANSITIONS,
+  createTransitionMarker,
+  sortTransitionMarkers,
+} from '../utils/transitionsBank';
+import {
+  addFeedbackEntry,
+  DEFAULT_AI_EDITOR_MEMORY,
+  removeFeedbackEntry,
+  sanitizeMemoryStore,
+} from '../utils/aiEditorMemory';
+
+const TRANSITION_MARKERS_STORAGE_KEY = 'ass_eq_transition_markers_v1';
+const AI_EDITOR_MEMORY_STORAGE_KEY = 'ass_eq_ai_editor_memory_v1';
 
 interface ShortsTemplateViewProps {
   studioMode?: 'shorts' | 'youtube';
@@ -143,6 +163,7 @@ interface ShortsTemplateViewProps {
   onConsumeExternalBg?: () => void;
   externalBgMusicSelection?: AppliedBgMusicSelection | null;
   onConsumeExternalBgMusic?: () => void;
+  transitionsBank?: SavedTransitionPreset[];
 }
 
 type ExportScriptTab =
@@ -197,6 +218,7 @@ export function ShortsTemplateView({
   onConsumeExternalBg,
   externalBgMusicSelection,
   onConsumeExternalBgMusic,
+  transitionsBank = BUILT_IN_TRANSITIONS,
 }: ShortsTemplateViewProps) {
   const isYoutubeMode = studioMode === 'youtube' || template.width > template.height;
   const formatSlug = isYoutubeMode ? 'youtube' : 'shorts';
@@ -219,6 +241,128 @@ export function ShortsTemplateView({
   const [timelineThumbs, setTimelineThumbs] = useState<Array<{ timeSec: number; url: string }>>([]);
   const [thumbsLoading, setThumbsLoading] = useState(false);
   const [thumbsError, setThumbsError] = useState<string | null>(null);
+
+  // Timeline transition markers (e.g. #Bokeh)
+  const [transitionMarkers, setTransitionMarkers] = useState<TimelineTransitionMarker[]>(() => {
+    try {
+      const raw = window.localStorage.getItem(TRANSITION_MARKERS_STORAGE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? sortTransitionMarkers(parsed) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [selectedTransitionMarkerId, setSelectedTransitionMarkerId] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(TRANSITION_MARKERS_STORAGE_KEY, JSON.stringify(transitionMarkers));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [transitionMarkers]);
+
+  // Ai-Editor learned feedback memory bank (universal root + localStorage fallback)
+  const [aiEditorMemory, setAiEditorMemory] = useState<AiEditorMemoryStore>(() => {
+    try {
+      const raw = window.localStorage.getItem(AI_EDITOR_MEMORY_STORAGE_KEY);
+      if (!raw) return DEFAULT_AI_EDITOR_MEMORY;
+      return sanitizeMemoryStore(JSON.parse(raw));
+    } catch {
+      return DEFAULT_AI_EDITOR_MEMORY;
+    }
+  });
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/ai-editor-memory')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { memory?: unknown } | null) => {
+        if (!active || !data?.memory) return;
+        const clean = sanitizeMemoryStore(data.memory);
+        setAiEditorMemory(clean);
+        try {
+          window.localStorage.setItem(AI_EDITOR_MEMORY_STORAGE_KEY, JSON.stringify(clean));
+        } catch {
+          // ignore
+        }
+      })
+      .catch(() => {
+        // Offline/local fallback remains active
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const persistAiEditorMemory = useCallback((next: AiEditorMemoryStore) => {
+    const clean = sanitizeMemoryStore(next);
+    setAiEditorMemory(clean);
+    try {
+      window.localStorage.setItem(AI_EDITOR_MEMORY_STORAGE_KEY, JSON.stringify(clean));
+    } catch {
+      // ignore
+    }
+    fetch('/api/ai-editor-memory', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ memory: clean }),
+    }).catch(() => {
+      // Keep localStorage fallback
+    });
+  }, []);
+
+  const handleAddTransitionMarker = useCallback(
+    (timeSec: number, tag?: string, note?: string) => {
+      const defaultTag = transitionsBank[0]?.tag || '#Bokeh';
+      const marker = createTransitionMarker(timeSec, tag || defaultTag, transitionsBank, note);
+      setTransitionMarkers((prev) => sortTransitionMarkers([...prev, marker]));
+      setSelectedTransitionMarkerId(marker.id);
+    },
+    [transitionsBank],
+  );
+
+  const handleUpdateTransitionMarker = useCallback(
+    (id: string, patch: Partial<TimelineTransitionMarker>) => {
+      setTransitionMarkers((prev) =>
+        sortTransitionMarkers(prev.map((m) => (m.id === id ? { ...m, ...patch } : m))),
+      );
+    },
+    [],
+  );
+
+  const handleRemoveTransitionMarker = useCallback((id: string) => {
+    setTransitionMarkers((prev) => prev.filter((m) => m.id !== id));
+    setSelectedTransitionMarkerId((cur) => (cur === id ? null : cur));
+  }, []);
+
+  const handleRecordAiEditorFeedback = useCallback(
+    (input: {
+      suggestion: AiEditorSuggestion;
+      rating: 'good' | 'bad';
+      note?: string;
+      applied?: boolean;
+    }) => {
+      const next = addFeedbackEntry(aiEditorMemory, {
+        ...input,
+        projectContextSummary: `${formatSlug} · ${mainMedia?.name || 'untitled'}`,
+      });
+      persistAiEditorMemory(next);
+    },
+    [aiEditorMemory, formatSlug, mainMedia?.name, persistAiEditorMemory],
+  );
+
+  const handleDeleteAiEditorFeedback = useCallback(
+    (entryId: string) => {
+      persistAiEditorMemory(removeFeedbackEntry(aiEditorMemory, entryId));
+    },
+    [aiEditorMemory, persistAiEditorMemory],
+  );
+
+  const handleClearAiEditorMemory = useCallback(() => {
+    persistAiEditorMemory({ entries: [], updatedAt: new Date().toISOString() });
+  }, [persistAiEditorMemory]);
 
   const loadVideoThumbnails = useCallback(async (savedPath: string) => {
     setThumbsLoading(true);
@@ -1925,6 +2069,8 @@ export function ShortsTemplateView({
       customMotionStyleId: activeCustomMotionStyle?.id,
       customMotionPySnippet: activeCustomMotionStyle?.pySnippet,
       videoStyle: activeVideoStyle,
+      transitionMarkers,
+      transitionsBank,
     }),
     [
       appRoot,
@@ -1983,6 +2129,8 @@ export function ShortsTemplateView({
       sampleFraming,
       hasRealAudio,
       resolvedEmbeddedSubtitleAss,
+      transitionMarkers,
+      transitionsBank,
     ],
   );
 
@@ -3883,6 +4031,16 @@ export function ShortsTemplateView({
                 setBgMusicMuted(v <= 0);
                 onTemplateChange({ bgMusicVolume: Number(Math.max(0, Math.min(1, v)).toFixed(2)) });
               }}
+              transitionMarkers={transitionMarkers}
+              transitionsBank={transitionsBank}
+              selectedTransitionMarkerId={selectedTransitionMarkerId}
+              onSelectTransitionMarker={setSelectedTransitionMarkerId}
+              onAddTransitionMarker={(timeSec, tag) => {
+                handleAddTransitionMarker(timeSec, tag);
+                showToast(`Added ${tag || transitionsBank[0]?.tag || '#Bokeh'} transition marker at ${timeSec.toFixed(1)}s.`);
+              }}
+              onUpdateTransitionMarker={handleUpdateTransitionMarker}
+              onRemoveTransitionMarker={handleRemoveTransitionMarker}
             />
 
             {/* VK.com-style lightweight timeline thumbnail strip (no full video download) */}
@@ -4633,6 +4791,24 @@ export function ShortsTemplateView({
           rawFaceJsonText={rawFaceJsonText}
           onClearFaceTrack={handleClearFaceTrack}
           onApplyAiBackground={handleApplyAiBackground}
+          transitionsBank={transitionsBank}
+          transitionMarkers={transitionMarkers}
+          aiEditorMemory={aiEditorMemory}
+          capturePreviewFrame={() => canvasRef.current?.renderPngDataUrl('preview') ?? null}
+          onSeekTime={handleSequenceSeek}
+          onAddTransitionMarker={(timeSec, tag, note) => {
+            handleAddTransitionMarker(timeSec, tag, note);
+            showToast(`Added ${tag || transitionsBank[0]?.tag || '#Bokeh'} marker at ${timeSec.toFixed(1)}s.`);
+          }}
+          onApplyAiZoom={(zoom, t) => {
+            handleSequenceSeek(t);
+            const clamped = Number(Math.max(1, Math.min(5, zoom)).toFixed(2));
+            onTemplateChange({ videoZoom: clamped });
+            showToast(`Applied ${clamped.toFixed(2)}× zoom at ${t.toFixed(1)}s.`);
+          }}
+          onRecordAiEditorFeedback={handleRecordAiEditorFeedback}
+          onDeleteAiEditorFeedback={handleDeleteAiEditorFeedback}
+          onClearAiEditorMemory={handleClearAiEditorMemory}
         />
       </div>
 

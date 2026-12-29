@@ -43,8 +43,15 @@ import {
   type ChannelAssPreset,
   parseChannelAssPreset,
 } from '../utils/channelAss';
+import type {
+  AiEditorMemoryStore,
+  AiEditorSuggestion,
+  SavedTransitionPreset,
+  TimelineTransitionMarker,
+} from '../types/transitions';
+import { AiEditorPanel } from './AiEditorPanel';
 
-export type InspectorSubTab = 'styles' | 'layout' | 'background' | 'audio' | 'subtitles' | 'face' | 'ai';
+export type InspectorSubTab = 'styles' | 'layout' | 'background' | 'audio' | 'subtitles' | 'face' | 'ai-editor';
 
 export interface InstalledCustomFont {
   filename: string;
@@ -225,6 +232,22 @@ interface ShortsTemplateInspectorProps {
   onSaveChannelPreset?: (preset: ChannelAssPreset) => Promise<void> | void;
   onDeleteChannelPreset?: (presetId: string) => Promise<void> | void;
   onDownloadChannelAss?: () => void;
+  // Transitions & Ai-Editor
+  transitionsBank?: SavedTransitionPreset[];
+  transitionMarkers?: TimelineTransitionMarker[];
+  aiEditorMemory?: AiEditorMemoryStore;
+  capturePreviewFrame?: () => string | null;
+  onSeekTime?: (timeSec: number) => void;
+  onAddTransitionMarker?: (timeSec: number, tag?: string, note?: string) => void;
+  onApplyAiZoom?: (zoom: number, timeSec: number) => void;
+  onRecordAiEditorFeedback?: (input: {
+    suggestion: AiEditorSuggestion;
+    rating: 'good' | 'bad';
+    note?: string;
+    applied?: boolean;
+  }) => void;
+  onDeleteAiEditorFeedback?: (entryId: string) => void;
+  onClearAiEditorMemory?: () => void;
 }
 
 const SUB_TABS: Array<{ id: InspectorSubTab; label: string }> = [
@@ -234,7 +257,7 @@ const SUB_TABS: Array<{ id: InspectorSubTab; label: string }> = [
   { id: 'audio', label: 'Audio' },
   { id: 'subtitles', label: 'Subs' },
   { id: 'face', label: 'Face' },
-  { id: 'ai', label: 'AI' },
+  { id: 'ai-editor', label: 'Ai-Editor' },
 ];
 
 export function ShortsTemplateInspector({
@@ -360,6 +383,16 @@ export function ShortsTemplateInspector({
   onSaveChannelPreset,
   onDeleteChannelPreset,
   onDownloadChannelAss,
+  transitionsBank = [],
+  transitionMarkers = [],
+  aiEditorMemory = { entries: [], updatedAt: '' },
+  capturePreviewFrame,
+  onSeekTime,
+  onAddTransitionMarker,
+  onApplyAiZoom,
+  onRecordAiEditorFeedback,
+  onDeleteAiEditorFeedback,
+  onClearAiEditorMemory,
 }: ShortsTemplateInspectorProps) {
   const [subTab, setSubTab] = useState<InspectorSubTab>('layout');
   const [showChannelPasteBox, setShowChannelPasteBox] = useState(false);
@@ -414,7 +447,7 @@ export function ShortsTemplateInspector({
   const [aiError, setAiError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (subTab !== 'ai') return;
+    if (subTab !== 'ai-editor') return;
     let active = true;
     fetch('/api/ai/providers')
       .then((r) => (r.ok ? r.json() : null))
@@ -4564,314 +4597,38 @@ export function ShortsTemplateInspector({
         </div>
       )}
 
-      {subTab === 'ai' && (
-        <div className="divide-y divide-[#262A30]">
-          {/* Section 1: Stock Background Providers (Coverr replaces deactivated Pexels) */}
-          <div className="p-4 space-y-3">
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <h2 className="flex items-center gap-1.5 text-xs font-semibold text-[#E6E9ED]">
-                  <Sparkles className="h-3.5 w-3.5 text-[#E86A33]" aria-hidden="true" />
-                  <span>AI Background Finder</span>
-                </h2>
-                <p className="mt-0.5 text-[10px] leading-relaxed text-[#8B939E]">
-                  Matches your transcript mood with HD stock backgrounds from Coverr, Pixabay, Unsplash, or Wikimedia.
-                </p>
-              </div>
-            </div>
-
-            {/* Provider status grid (keys live safely in server env / Colab Secrets — never browser inputs) */}
-            {aiProviders.length > 0 && (
-              <div className="grid grid-cols-2 gap-1.5">
-                {aiProviders.map((prov) => (
-                  <button
-                    key={prov.id}
-                    type="button"
-                    onClick={() => onChange({ aiBgProvider: prov.id as AiBgProvider })}
-                    className={`rounded border px-2 py-1.5 text-left transition-colors ${
-                      template.aiBgProvider === prov.id
-                        ? 'border-[#E86A33] bg-[#E86A33]/12'
-                        : 'border-[#2E343D] bg-[#121417] hover:border-[#464E5B]'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="truncate text-[10.5px] font-semibold text-[#E6E9ED]">{prov.label}</span>
-                      <span
-                        className={`shrink-0 text-[9px] font-semibold ${
-                          prov.configured ? 'text-[#9CE3B8]' : 'text-[#7E8794]'
-                        }`}
-                      >
-                        {prov.configured ? 'Ready' : 'No key'}
-                      </span>
-                    </div>
-                    <div className="truncate text-[9px] text-[#7E8794]">
-                      {prov.supportsVideo ? 'Video + Photo' : 'Photos only'}
-                    </div>
-                  </button>
-                ))}
-              </div>
-            )}
-
-            <label className="block text-xs text-[#9AA2AE]">
-              <span className="mb-1 block">Active stock platform</span>
-              <select
-                value={template.aiBgProvider}
-                onChange={(e) => onChange({ aiBgProvider: e.target.value as AiBgProvider })}
-                className="h-8 w-full rounded-md border border-[#2F353F] bg-[#111315] px-2.5 text-xs text-[#E6E9ED] focus:border-[#E86A33] focus:outline-none"
-              >
-                <option value="auto">Auto (Coverr → Pixabay → Unsplash → Wikimedia)</option>
-                <option value="coverr">Coverr (recommended Pexels replacement)</option>
-                <option value="pixabay">Pixabay (videos &amp; photos)</option>
-                <option value="unsplash">Unsplash (photos)</option>
-                <option value="wikimedia">Wikimedia Commons (no key, photos)</option>
-              </select>
-            </label>
-
-            <p className="rounded border border-[#262A30] bg-[#121417] px-2.5 py-1.5 text-[10px] leading-relaxed text-[#8B939E]">
-              API keys are read server-side from environment secrets (<span className="font-mono text-[#CBD2DC]">COVERR_API_KEY</span>, <span className="font-mono text-[#CBD2DC]">PIXABAY_API_KEY</span>, <span className="font-mono text-[#CBD2DC]">UNSPLASH_ACCESS_KEY</span>) and Colab Secrets.
-            </p>
-
-            <div className="space-y-1.5 text-[11px] text-[#9AA2AE]">
-              <label className="flex cursor-pointer items-center justify-between gap-2">
-                <span>Use stock photo instead of video</span>
-                <input
-                  type="checkbox"
-                  checked={template.aiBgUseImage}
-                  onChange={(e) => onChange({ aiBgUseImage: e.target.checked })}
-                  className="h-3.5 w-3.5 accent-[#E86A33]"
-                />
-              </label>
-              <label className="flex cursor-pointer items-center justify-between gap-2">
-                <span>Apply AI recommended blur &amp; dim</span>
-                <input
-                  type="checkbox"
-                  checked={template.aiBgApplyEffects}
-                  onChange={(e) => onChange({ aiBgApplyEffects: e.target.checked })}
-                  className="h-3.5 w-3.5 accent-[#E86A33]"
-                />
-              </label>
-              <label className="flex cursor-pointer items-center justify-between gap-2">
-                <span>Enable AI auto-background in Colab export</span>
-                <input
-                  type="checkbox"
-                  checked={template.bgMode === 'ai_auto'}
-                  onChange={(e) => onChange({ bgMode: e.target.checked ? 'ai_auto' : 'custom' })}
-                  className="h-3.5 w-3.5 accent-[#E86A33]"
-                />
-              </label>
-            </div>
-
-            <label className="block text-xs text-[#9AA2AE]">
-              <span className="mb-1 block">Mood / topic hint (optional if SRT is loaded)</span>
-              <input
-                type="text"
-                value={aiTopicHint}
-                onChange={(e) => setAiTopicHint(e.target.value)}
-                placeholder="e.g. calm night reflection, spiritual speech, dark epic..."
-                className="h-8 w-full rounded-md border border-[#2F353F] bg-[#111315] px-2.5 text-xs text-[#E6E9ED] placeholder-[#5D6572] focus:border-[#E86A33] focus:outline-none"
-              />
-            </label>
-
-            <button
-              type="button"
-              disabled={aiBusyPlan || aiBusySearch}
-              onClick={() => void handleAiAnalyzeAndSearch()}
-              className="flex h-8 w-full items-center justify-center gap-1.5 rounded-md bg-[#E86A33] px-3 text-xs font-semibold text-[#111315] transition-colors hover:bg-[#F07A46] disabled:opacity-50"
-            >
-              {aiBusyPlan ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-              ) : (
-                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-              )}
-              <span>{aiBusyPlan ? 'Analyzing mood…' : 'Analyze Mood & Find Background'}</span>
-            </button>
-
-            <div className="flex gap-1.5">
-              <input
-                type="text"
-                value={aiSearchQuery}
-                onChange={(e) => setAiSearchQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    void handleAiSearch();
-                  }
-                }}
-                placeholder="Or search stock directly..."
-                className="h-8 flex-1 rounded-md border border-[#2F353F] bg-[#111315] px-2.5 text-xs text-[#E6E9ED] placeholder-[#5D6572] focus:border-[#E86A33] focus:outline-none"
-              />
-              <button
-                type="button"
-                disabled={aiBusySearch}
-                onClick={() => void handleAiSearch()}
-                className="inline-flex h-8 items-center gap-1 rounded-md border border-[#323842] bg-[#121417] px-2.5 text-[11px] font-medium text-[#E6E9ED] hover:border-[#E86A33] disabled:opacity-50"
-              >
-                {aiBusySearch ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <Search className="h-3.5 w-3.5" aria-hidden="true" />}
-                <span>Find</span>
-              </button>
-            </div>
-
-            {aiError && (
-              <div role="alert" className="rounded border border-[#6E2D2C] bg-[#2B1718] px-2.5 py-2 text-[10.5px] leading-relaxed text-[#F4A6A3]">
-                {aiError}
-              </div>
-            )}
-
-            {aiWarnings.length > 0 && (
-              <div className="rounded border border-[#4A3B24] bg-[#221B11] px-2.5 py-2 text-[10px] leading-relaxed text-[#F6B86B]">
-                {aiWarnings.join(' · ')}
-              </div>
-            )}
-
-            {aiPlan && (
-              <div className="rounded-md border border-[#2E343D] bg-[#121417] p-2.5 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold text-[#E6E9ED]">{aiPlan.atmosphere}</span>
-                  <span className="font-mono text-[9.5px] text-[#9AA2AE]">
-                    blur {aiPlan.recommendedBlur}px · dim {Math.round(aiPlan.recommendedDim * 100)}%
-                  </span>
-                </div>
-                <p className="text-[10px] leading-relaxed text-[#9AA2AE]">{aiPlan.themeSummary}</p>
-                {aiPlan.searchQueries.length > 0 && (
-                  <div className="flex flex-wrap gap-1">
-                    {aiPlan.searchQueries.map((q) => (
-                      <button
-                        key={q}
-                        type="button"
-                        onClick={() => {
-                          setAiSearchQuery(q);
-                          void handleAiSearch(q);
-                        }}
-                        className="rounded border border-[#2E343D] bg-[#181B1F] px-1.5 py-0.5 text-[9.5px] text-[#CBD2DC] hover:border-[#E86A33] hover:text-[#F6B86B]"
-                      >
-                        {q}
-                      </button>
-                    ))}
-                  </div>
-                )}
-                {aiPlan.rationale && (
-                  <p className="text-[9.5px] leading-relaxed text-[#7E8794]">{aiPlan.rationale}</p>
-                )}
-              </div>
-            )}
-
-            {aiCandidates.length > 0 && (
-              <div className="space-y-1.5">
-                <div className="text-[10px] font-medium text-[#9AA2AE]">Results ({aiCandidates.length})</div>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {aiCandidates.map((cand) => {
-                    const isApplying = aiApplyingId === cand.id;
-                    return (
-                      <div key={cand.id} className="overflow-hidden rounded border border-[#2E343D] bg-[#121417]">
-                        <div className="relative h-20 w-full bg-[#0D0F12]">
-                          {cand.kind === 'image' || !/\.(mp4|webm|mov)(\?|$)/i.test(cand.previewUrl) ? (
-                            <img
-                              src={cand.previewUrl}
-                              alt={cand.title}
-                              className="h-full w-full object-cover"
-                            />
-                          ) : (
-                            <video
-                              src={cand.previewUrl}
-                              muted
-                              playsInline
-                              preload="metadata"
-                              className="h-full w-full object-cover"
-                            />
-                          )}
-                          <span className="absolute left-1 top-1 rounded bg-black/75 px-1 py-0.5 text-[8.5px] font-semibold uppercase text-[#E6E9ED]">
-                            {cand.provider}
-                          </span>
-                        </div>
-                        <div className="p-1.5 space-y-1">
-                          <div className="truncate text-[9.5px] text-[#CBD2DC]" title={cand.title}>
-                            {cand.title}
-                          </div>
-                          <button
-                            type="button"
-                            disabled={Boolean(aiApplyingId) || !onApplyAiBackground}
-                            onClick={async () => {
-                              if (!onApplyAiBackground) return;
-                              setAiApplyingId(cand.id);
-                              setAiError(null);
-                              try {
-                                await onApplyAiBackground({
-                                  downloadUrl: cand.downloadUrl,
-                                  title: cand.title,
-                                  ext: cand.ext,
-                                  kind: cand.kind,
-                                  provider: cand.provider,
-                                  recommendedBlur: template.aiBgApplyEffects ? aiPlan?.recommendedBlur : undefined,
-                                  recommendedDim: template.aiBgApplyEffects ? aiPlan?.recommendedDim : undefined,
-                                });
-                              } catch (err) {
-                                setAiError(err instanceof Error ? err.message : 'Failed to apply background.');
-                              } finally {
-                                setAiApplyingId(null);
-                              }
-                            }}
-                            className="flex h-6 w-full items-center justify-center gap-1 rounded border border-[#E86A33]/60 bg-[#E86A33]/12 text-[9.5px] font-semibold text-[#F6B86B] hover:bg-[#E86A33]/25 disabled:opacity-50"
-                          >
-                            {isApplying ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" /> : null}
-                            <span>{isApplying ? 'Loading…' : 'Use background'}</span>
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Section 2: Pointer to dedicated Face Tracking tab */}
-          <div className="p-4 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-xs font-semibold text-[#E6E9ED]">Face Tracking &amp; Speaker Ref</h2>
-              <button
-                type="button"
-                onClick={() => setSubTab('face')}
-                className="inline-flex items-center gap-1 rounded border border-[#E86A33]/60 bg-[#E86A33]/12 px-2 py-0.5 text-[10px] font-semibold text-[#F6B86B] hover:bg-[#E86A33]/25"
-              >
-                <span>Open Face tab →</span>
-              </button>
-            </div>
-            <p className="text-[10px] leading-relaxed text-[#8B939E]">
-              Snap a speaker reference frame, lock your current XY/Zoom sample, and run <span className="font-mono text-[#CBD2DC]">Create Face Track JSON</span> inside the dedicated <span className="font-semibold text-[#E6E9ED]">Face</span> tab.
-            </p>
-          </div>
-
-          {/* Section 3: AI Transcription & SRT Pipeline Summary */}
-          <div className="p-4 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-xs font-semibold text-[#E6E9ED]">Subtitle AI Pipeline</h2>
-              <span className="font-mono text-[9.5px] text-[#9CE3B8]">
-                {aiGeminiConfigured === false ? 'Key missing' : aiTranscriptionModel}
-              </span>
-            </div>
-            <p className="text-[10px] leading-relaxed text-[#8B939E]">
-              Studio transcription uses the active <span className="font-mono text-[#CBD2DC]">{aiTranscriptionModel}</span> model (unchanged).
-            </p>
-            <label className="flex cursor-pointer items-center justify-between gap-2 text-[11px] text-[#9AA2AE]">
-              <span>Use existing SRT (skip AI edit)</span>
-              <input
-                type="checkbox"
-                checked={template.useExistingSrt}
-                onChange={(e) => onChange({ useExistingSrt: e.target.checked })}
-                className="h-3.5 w-3.5 accent-[#E86A33]"
-              />
-            </label>
-            <label className="flex cursor-pointer items-center justify-between gap-2 text-[11px] text-[#9AA2AE]">
-              <span>Spell-check SRT with Gemini</span>
-              <input
-                type="checkbox"
-                checked={template.spellCheckSrtWithGemini}
-                onChange={(e) => onChange({ spellCheckSrtWithGemini: e.target.checked })}
-                className="h-3.5 w-3.5 accent-[#E86A33]"
-              />
-            </label>
-          </div>
-        </div>
+      {subTab === 'ai-editor' && (
+        <AiEditorPanel
+          memoryStore={aiEditorMemory}
+          transitions={transitionsBank}
+          transitionMarkers={transitionMarkers}
+          currentTime={currentTime}
+          durationSec={renderDuration > 0 ? renderDuration : 8}
+          srtText={srtText}
+          faceCutTimes={
+            faceTrack?.targets
+              ? faceTrack.targets
+                  .map((t) => Number(t.startTime))
+                  .filter((v, i, arr) => Number.isFinite(v) && v > 0 && (i === 0 || Math.abs(v - arr[i - 1]) > 0.05))
+              : []
+          }
+          styleName={activeVideoStyle?.name || template.bgMode}
+          videoZoom={template.videoZoom}
+          bgMusicName={bgMusicName ?? null}
+          capturePreviewFrame={capturePreviewFrame}
+          onSeek={(t) => onSeekTime?.(t)}
+          onApplyTransition={(t, tag, note) => onAddTransitionMarker?.(t, tag, note)}
+          onApplyZoom={(zoom, t) => {
+            if (onApplyAiZoom) {
+              onApplyAiZoom(zoom, t);
+            } else {
+              onChange({ videoZoom: Number(Math.max(1, Math.min(5, zoom)).toFixed(2)) });
+            }
+          }}
+          onRecordFeedback={(input) => onRecordAiEditorFeedback?.(input)}
+          onDeleteFeedbackEntry={(id) => onDeleteAiEditorFeedback?.(id)}
+          onClearMemory={() => onClearAiEditorMemory?.()}
+        />
       )}
     </aside>
   );

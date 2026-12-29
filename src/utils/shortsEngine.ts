@@ -4992,6 +4992,174 @@ def render_preview_frame(cfg, preview_time_sec=0.0, out_png=None):
     subprocess.check_call(ff_args)
     print(f"[PREVIEW] Saved exact frame -> {target_png}")
     return target_png
+
+
+def _normalize_transition_tag_py(raw_tag):
+    cleaned = str(raw_tag or "").strip().lstrip("#").replace(" ", "")
+    cleaned = "".join(ch for ch in cleaned if ch.isalnum() or ch in ("_", "-"))
+    return f"#{cleaned.lower()}" if cleaned else ""
+
+
+def _extract_drive_id_py(url):
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    m = re.search(r"/file/d/([a-zA-Z0-9_-]{10,})", text)
+    if m:
+        return m.group(1)
+    m = re.search(r"[?&]id=([a-zA-Z0-9_-]{10,})", text)
+    return m.group(1) if m else ""
+
+
+def _download_transition_asset_py(asset, cache_dir):
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    asset_id = str(asset.get("id") or "asset").strip()
+    url = str(asset.get("url") or "").strip()
+    drive_id = str(asset.get("driveFileId") or _extract_drive_id_py(url)).strip()
+    target = cache_dir / f"{asset_id}_{drive_id or 'file'}.mp4"
+    if target.exists() and target.stat().st_size > 1024:
+        return str(target)
+
+    if drive_id:
+        try:
+            subprocess.check_call([sys.executable, "-m", "gdown", "--id", drive_id, "-O", str(target), "-q"])
+            if target.exists() and target.stat().st_size > 1024:
+                return str(target)
+        except Exception as _gd_err:
+            print(f"[BOKEH] gdown fallback for {asset_id}: {_gd_err}")
+
+    download_url = f"https://drive.google.com/uc?export=download&id={drive_id}" if drive_id else url
+    if download_url:
+        try:
+            import urllib.request
+            urllib.request.urlretrieve(download_url, str(target))
+            if target.exists() and target.stat().st_size > 1024:
+                return str(target)
+        except Exception as _dl_err:
+            print(f"[BOKEH] Direct download failed for {asset_id}: {_dl_err}")
+    return ""
+
+
+def apply_bokeh_transition_markers(mp4_path, cfg):
+    """
+    Applies #Bokeh timeline transition markers (reverse-engineered from mixkit-471.prproj)
+    as a post-pass without touching VHS_glitch_transition.
+    Layers:
+      - V2 Adjustment: Brightness flash (0->100->0, +-20f), Contrast 50, Gaussian Blur (0->50->1, +-15f)
+      - V3 Bokeh 02: Screen blend mode (22), Opacity 0->100% over 15 frames
+      - V4 Bokeh 01: Screen blend mode (22), constant Opacity 100%
+    """
+    markers = list(cfg.get("transition_markers") or [])
+    if not markers:
+        return mp4_path
+
+    bank = list(cfg.get("transitions_bank") or [])
+    bokeh_preset = None
+    for item in bank:
+        if _normalize_transition_tag_py(item.get("tag")) == "#bokeh" or item.get("kind") == "bokeh-overlay":
+            bokeh_preset = item
+            break
+
+    bokeh_markers = []
+    for mk in markers:
+        tag_norm = _normalize_transition_tag_py(mk.get("tag"))
+        if tag_norm == "#bokeh" or (bokeh_preset and mk.get("transitionId") == bokeh_preset.get("id")):
+            try:
+                t_val = float(mk.get("timeSec", 0.0))
+                if t_val >= 0:
+                    bokeh_markers.append(t_val)
+            except Exception:
+                continue
+
+    if not bokeh_markers:
+        return mp4_path
+
+    assets = list((bokeh_preset or {}).get("assets") or [])
+    asset_1 = assets[0] if len(assets) > 0 else {
+        "id": "bokeh-01",
+        "driveFileId": "1ZL1XauMD-jI0qcvoxF1J4b_-Ta2Pk7Qv",
+        "url": "https://drive.google.com/file/d/1ZL1XauMD-jI0qcvoxF1J4b_-Ta2Pk7Qv/view?usp=sharing",
+    }
+    asset_2 = assets[1] if len(assets) > 1 else {
+        "id": "bokeh-02",
+        "driveFileId": "1q0rDGYVYAavaI--fp0-aCzWttUh_EI5k",
+        "url": "https://drive.google.com/file/d/1q0rDGYVYAavaI--fp0-aCzWttUh_EI5k/view?usp=sharing",
+    }
+
+    params = dict((bokeh_preset or {}).get("params") or {})
+    src_fps = float(params.get("fps") or 29.97)
+    b_half = float(params.get("brightnessHalfFrames") or 20) / src_fps
+    g_half = float(params.get("blurHalfFrames") or 15) / src_fps
+    fade2_sec = 15.0 / src_fps
+    dur_total = float((bokeh_preset or {}).get("durationSec") or 3.67)
+    cut_offset = float((bokeh_preset or {}).get("cutOffsetSec") or 1.668)
+
+    work_dir = Path(cfg.get("work_dir") or Path(mp4_path).parent)
+    cache_dir = work_dir / "transitions_cache"
+    b1_path = _download_transition_asset_py(asset_1, cache_dir)
+    b2_path = _download_transition_asset_py(asset_2, cache_dir)
+    if not b1_path or not b2_path:
+        print("[BOKEH] Skipping #Bokeh markers (could not download Bokeh 01/02 footage).")
+        return mp4_path
+
+    probe_cmd = [
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height", "-show_entries", "format=duration",
+        "-of", "json", str(mp4_path),
+    ]
+    info = json.loads(subprocess.check_output(probe_cmd).decode("utf-8", errors="ignore") or "{}")
+    stream = (info.get("streams") or [{}])[0]
+    w = int(stream.get("width") or cfg.get("width") or 1080)
+    h = int(stream.get("height") or cfg.get("height") or 1920)
+    vid_dur = float((info.get("format") or {}).get("duration") or 0.0)
+
+    current_in = str(mp4_path)
+    for idx, t_cut in enumerate(sorted(bokeh_markers)):
+        t_start = max(0.0, t_cut - cut_offset)
+        t_end = (t_start + dur_total) if vid_dur <= 0 else min(vid_dur, t_start + dur_total)
+        win = max(0.25, t_end - t_start)
+        if t_start >= (vid_dur if vid_dur > 0 else t_start + 1.0):
+            continue
+
+        out_step = str(work_dir / f"_bokeh_step_{idx}.mp4")
+        adj_half = max(b_half, g_half)
+        b_tri = f"max(0,1-abs(t-{t_cut:.3f})/{b_half:.3f})"
+        enable_win = f"between(t,{t_start:.3f},{t_end:.3f})"
+        enable_adj = f"between(t,{max(0.0, t_cut - adj_half):.3f},{t_cut + adj_half:.3f})"
+
+        fc = ";".join([
+            f"[0:v]split=2[base][adj_src]",
+            f"[adj_src]eq=brightness='{b_tri}*0.42':contrast=1.18:eval=frame,gblur=sigma=18:steps=2,format=yuva420p,colorchannelmixer=aa=0.55[adj_fx]",
+            f"[base][adj_fx]overlay=0:0:enable='{enable_adj}',format=gbrp[v_adj]",
+            f"[2:v]setpts=PTS-STARTPTS+{t_start:.3f}/TB,scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},format=rgba,fade=t=in:st={t_start:.3f}:d={fade2_sec:.3f}:alpha=1,format=gbrp[b2]",
+            f"[v_adj][b2]blend=all_mode=screen:enable='{enable_win}'[v_b2]",
+            f"[1:v]setpts=PTS-STARTPTS+{t_start:.3f}/TB,scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},format=gbrp[b1]",
+            f"[v_b2][b1]blend=all_mode=screen:enable='{enable_win}',format=yuv420p[vout]",
+        ])
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
+            "-i", current_in,
+            "-stream_loop", "-1", "-i", b1_path,
+            "-stream_loop", "-1", "-i", b2_path,
+            "-filter_complex", fc,
+            "-map", "[vout]", "-map", "0:a?",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", str(cfg.get("main_crf", 22)),
+            "-c:a", "copy", "-shortest",
+            out_step,
+        ]
+        subprocess.check_call(cmd)
+        if current_in != str(mp4_path):
+            try:
+                Path(current_in).unlink(missing_ok=True)
+            except Exception:
+                pass
+        current_in = out_step
+        print(f"[BOKEH] Applied #Bokeh transition #{idx + 1} at {t_cut:.2f}s (window {t_start:.2f}s..{t_end:.2f}s)")
+
+    if current_in != str(mp4_path):
+        shutil.move(current_in, str(mp4_path))
+    return mp4_path
 `;
 
 function buildPythonConfigDict(
@@ -5259,6 +5427,8 @@ function buildPythonConfigDict(
     work_dir: workDir,
     style_cache_dir: 'style_cache',
     fonts_dir: meta.fontsDir || 'fonts',
+    transition_markers: meta.transitionMarkers ?? [],
+    transitions_bank: meta.transitionsBank ?? [],
   };
 }
 
@@ -5313,6 +5483,7 @@ ${SHARED_PYTHON_ENGINE_BODY}
 
 if __name__ == "__main__":
     out_file = run_shorts_render(CONFIG)
+    out_file = apply_bokeh_transition_markers(out_file, CONFIG)
     print(f"Finished Windows render: {os.path.abspath(out_file)}")
 `;
 }
@@ -5863,6 +6034,7 @@ if preview_without_render:
     print(f"[PREVIEW ONLY] Stopped before full render (t={float(preview_time_sec):.2f}s). Uncheck preview_without_render to render MP4.")
 else:
     final_mp4 = run_shorts_render(CONFIG)
+    final_mp4 = apply_bokeh_transition_markers(final_mp4, CONFIG)
     print(f"[OUTPUT] Final video -> {Path(final_mp4).resolve()} (output_dir='{output_dir}')")
     # Remove scratch intermediates & copy completed local /content project folder back to Drive
     try:
@@ -6245,13 +6417,25 @@ if ONE_GO_AI_BG_URL:
         print(f"[ONE-GO] Background file not found at {resolved_bg_path} (Drive ID: {ONE_GO_BG_DRIVE_ID}).")
 `;
 
-  // Ensure the entire emitted script is pure ASCII and has zero Colab form-param markers.
+  const previewTimeValue = Math.max(
+    0,
+    Number.isFinite(meta.oneGoPreviewTimeSec) ? Number(meta.oneGoPreviewTimeSec) : 0,
+  ).toFixed(2);
+  const previewParamsBlock = meta.oneGoPreviewOnly
+    ? `
+#@markdown ### Preview Only (Single Frame)
+preview_only = True #@param {type:"boolean"}
+preview_time_sec = ${previewTimeValue} #@param {type:"number"}
+`
+    : '';
+
+  // Ensure the entire emitted script is pure ASCII and has zero Colab form-param markers (unless Preview 1 frame is enabled).
   const rawScript = `#@title ASS EQ Studio - ${safeTitleStem} (ONE-GO ${safeStyleTag}) { display-mode: "code" }
 # Press Play and wait for the finished MP4. Zero parameters, zero prompts, zero manual edits.
 # Main video is NEVER embedded - Colab reads it directly from ONE_GO_MAIN_DRIVE_PATH on Drive.
 # Large EQ .ass files are generated natively on Colab so this snippet stays tiny (~100-350 KB).
 # Optional API keys (if ever needed for fallback) are read safely from Colab Secrets / env vars only.
-
+${previewParamsBlock}
 import base64, ctypes, hashlib, json, math, os, random, re, shutil, subprocess, sys, tempfile, urllib.request, wave
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -6509,14 +6693,20 @@ else:
 
 ${
   meta.oneGoPreviewOnly
-    ? `_preview_png = render_preview_frame(CONFIG, ${Math.max(0, Number.isFinite(meta.oneGoPreviewTimeSec) ? Number(meta.oneGoPreviewTimeSec) : 0).toFixed(2)}, str(work_dir_path / "one_go_frame_preview.png"))
-print(f"[ONE-GO PREVIEW] Rendered single frame (t=${Math.max(0, Number.isFinite(meta.oneGoPreviewTimeSec) ? Number(meta.oneGoPreviewTimeSec) : 0).toFixed(2)}s) -> {Path(_preview_png).resolve()}")
-try:
-    from IPython.display import display as _ipy_display, Image as _IPyImage
-    _ipy_display(_IPyImage(filename=_preview_png, width=420))
-except Exception as _disp_err:
-    print(f"[ONE-GO PREVIEW] Saved PNG (inline display unavailable): {_disp_err}")`
+    ? `if preview_only:
+    _preview_png = render_preview_frame(CONFIG, float(preview_time_sec), str(work_dir_path / "one_go_frame_preview.png"))
+    print(f"[ONE-GO PREVIEW] Rendered single frame (t={float(preview_time_sec):.2f}s) -> {Path(_preview_png).resolve()}")
+    try:
+        from IPython.display import display as _ipy_display, Image as _IPyImage
+        _ipy_display(_IPyImage(filename=_preview_png, width=420))
+    except Exception as _disp_err:
+        print(f"[ONE-GO PREVIEW] Saved PNG (inline display unavailable): {_disp_err}")
+else:
+    final_mp4 = run_shorts_render(CONFIG)
+    final_mp4 = apply_bokeh_transition_markers(final_mp4, CONFIG)
+    print(f"[ONE-GO DONE] Final video saved -> {Path(final_mp4).resolve()}")`
     : `final_mp4 = run_shorts_render(CONFIG)
+final_mp4 = apply_bokeh_transition_markers(final_mp4, CONFIG)
 print(f"[ONE-GO DONE] Final video saved -> {Path(final_mp4).resolve()}")`
 }
 
@@ -6530,8 +6720,11 @@ except Exception as _sync_err:
     print(f"[ONE-GO SYNC] Backup warning: {_sync_err}")
 `;
 
-  // Guarantee zero Colab form parameter tags and 100% pure ASCII output.
-  return toPureAsciiString(rawScript).replace(/#@\s*param\b/gi, '# param');
+  // Guarantee 100% pure ASCII output; strip #@param tags unless the explicit Preview 1 frame toggle is enabled.
+  const asciiScript = toPureAsciiString(rawScript);
+  return meta.oneGoPreviewOnly
+    ? asciiScript
+    : asciiScript.replace(/#@\s*param\b/gi, '# param');
 }
 
 /**

@@ -137,6 +137,46 @@ export interface ShortsExportMeta {
   /** Optional ONE-GO Colab single-frame preview toggle (omitted completely from script when false). */
   oneGoPreviewOnly?: boolean;
   oneGoPreviewTimeSec?: number;
+  /** Manual timeline transition markers (e.g. #Bokeh) and saved transitions bank metadata. */
+  transitionMarkers?: Array<{
+    id: string;
+    timeSec: number;
+    tag: string;
+    transitionId?: string;
+    note?: string;
+  }>;
+  transitionsBank?: Array<{
+    id: string;
+    name: string;
+    tag: string;
+    effectKind?: 'transition' | 'overlay';
+    kind: 'bokeh-overlay' | 'glitch-procedural' | 'strobe-procedural' | 'overlay-footage' | 'custom';
+    durationSec: number;
+    cutOffsetSec: number;
+    effectChain?: string[];
+    params?: {
+      brightnessPeak: number;
+      brightnessHalfFrames: number;
+      contrast: number;
+      blurPeak: number;
+      blurEnd: number;
+      blurHalfFrames: number;
+      repeatEdgePixels: boolean;
+      fps: number;
+    };
+    assets: Array<{
+      id: string;
+      label: string;
+      url: string;
+      driveFileId?: string;
+      blendMode: 'screen' | 'normal' | 'add';
+      blendModeCode?: number;
+      opacityStart: number;
+      opacityEnd: number;
+      fadeInFrames?: number;
+      role: 'overlay';
+    }>;
+  }>;
 }
 
 export interface ShortsSpecDocument {

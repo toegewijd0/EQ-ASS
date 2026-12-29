@@ -939,6 +939,8 @@ test('ONE-GO single-frame preview toggle emits preview code only when enabled an
   assert.ok(!fullRender.includes('one_go_frame_preview.png'));
   assert.ok(!fullRender.includes('[ONE-GO PREVIEW]'));
   assert.ok(!fullRender.includes('_preview_png = render_preview_frame('));
+  assert.ok(!fullRender.includes('preview_only'));
+  assert.doesNotMatch(fullRender, /#@\s*param/i);
 
   const previewOnly = generateColabOneGoEngine(DEFAULT_CONFIG, DEFAULT_SHORTS_TEMPLATE, {
     mainFilename: 'clip.mp4',
@@ -947,11 +949,14 @@ test('ONE-GO single-frame preview toggle emits preview code only when enabled an
     oneGoPreviewOnly: true,
     oneGoPreviewTimeSec: 4.5,
   });
-  assert.ok(previewOnly.includes('_preview_png = render_preview_frame(CONFIG, 4.50,'));
+  assert.ok(previewOnly.includes('preview_only = True #@param {type:"boolean"}'));
+  assert.ok(previewOnly.includes('preview_time_sec = 4.50 #@param {type:"number"}'));
+  assert.ok(previewOnly.includes('if preview_only:'));
+  assert.ok(previewOnly.includes('_preview_png = render_preview_frame(CONFIG, float(preview_time_sec),'));
   assert.ok(previewOnly.includes('one_go_frame_preview.png'));
   assert.ok(previewOnly.includes('[ONE-GO PREVIEW]'));
   assert.ok(previewOnly.includes('from IPython.display import display as _ipy_display, Image as _IPyImage'));
-  assert.ok(!previewOnly.includes('final_mp4 = run_shorts_render(CONFIG)'));
+  assert.ok(previewOnly.includes('else:\n    final_mp4 = run_shorts_render(CONFIG)'));
 
   const tmpPy = path.join(os.tmpdir(), `one_go_preview_${Date.now()}.py`);
   fs.writeFileSync(tmpPy, previewOnly, 'utf8');
@@ -962,6 +967,61 @@ test('ONE-GO single-frame preview toggle emits preview code only when enabled an
   }
 });
 
+test('transition markers emit apply_bokeh_transition_markers with exact Bokeh 1/2 Drive IDs without touching VHS_glitch_transition', () => {
+  const script = generateColabOneGoEngine(DEFAULT_CONFIG, DEFAULT_SHORTS_TEMPLATE, {
+    mainFilename: 'clip.mp4',
+    mainDriveColabPath: '/content/drive/MyDrive/demo/clip.mp4',
+    videoStyle: VHS2_FILM_STRIP_STYLE,
+    transitionMarkers: [{ id: 'trm_1', timeSec: 4.2, tag: '#Bokeh', transitionId: 'builtin-bokeh-03' }],
+    transitionsBank: [
+      {
+        id: 'builtin-bokeh-03',
+        name: 'Bokeh Transition 03',
+        tag: '#Bokeh',
+        kind: 'bokeh-overlay',
+        durationSec: 3.67,
+        cutOffsetSec: 1.668,
+        assets: [
+          {
+            id: 'bokeh-01',
+            label: 'Bokeh 01 (V4)',
+            url: 'https://drive.google.com/file/d/1ZL1XauMD-jI0qcvoxF1J4b_-Ta2Pk7Qv/view?usp=sharing',
+            driveFileId: '1ZL1XauMD-jI0qcvoxF1J4b_-Ta2Pk7Qv',
+            blendMode: 'screen',
+            blendModeCode: 22,
+            opacityStart: 100,
+            opacityEnd: 100,
+            role: 'overlay',
+          },
+          {
+            id: 'bokeh-02',
+            label: 'Bokeh 02 (V3)',
+            url: 'https://drive.google.com/file/d/1q0rDGYVYAavaI--fp0-aCzWttUh_EI5k/view?usp=sharing',
+            driveFileId: '1q0rDGYVYAavaI--fp0-aCzWttUh_EI5k',
+            blendMode: 'screen',
+            blendModeCode: 22,
+            opacityStart: 0,
+            opacityEnd: 100,
+            fadeInFrames: 15,
+            role: 'overlay',
+          },
+        ],
+      },
+    ],
+  });
 
+  assert.ok(script.includes('def apply_bokeh_transition_markers('));
+  assert.ok(script.includes('final_mp4 = apply_bokeh_transition_markers(final_mp4, CONFIG)'));
+  assert.ok(script.includes('1ZL1XauMD-jI0qcvoxF1J4b_-Ta2Pk7Qv'));
+  assert.ok(script.includes('1q0rDGYVYAavaI--fp0-aCzWttUh_EI5k'));
+  assert.ok(script.includes('#Bokeh'));
+  assert.ok(script.includes('def VHS_glitch_transition('));
 
-
+  const tmpPy = path.join(os.tmpdir(), `bokeh_tr_${Date.now()}.py`);
+  fs.writeFileSync(tmpPy, script, 'utf8');
+  try {
+    execFileSync('python3', ['-m', 'py_compile', tmpPy], { stdio: 'pipe' });
+  } finally {
+    fs.rmSync(tmpPy, { force: true });
+  }
+});

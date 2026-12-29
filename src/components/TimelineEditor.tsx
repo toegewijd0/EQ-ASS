@@ -1,5 +1,6 @@
-import React, { useMemo, useRef } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Copy,
@@ -12,12 +13,18 @@ import {
   Trash2,
   Volume2,
   VolumeX,
+  Zap,
 } from 'lucide-react';
+import type {
+  SavedTransitionPreset,
+  TimelineTransitionMarker,
+} from '../types/transitions';
 import {
   computeTimelineRanges,
   formatTimelineTimecode,
   type TimelineClip,
 } from '../utils/timelineClips';
+import { formatMarkerTime, normalizeTransitionTag } from '../utils/transitionsBank';
 
 interface TimelineEditorProps {
   clips: TimelineClip[];
@@ -49,6 +56,13 @@ interface TimelineEditorProps {
   onPickClipFaceJson: (clipId: string, file: File) => void;
   onToggleBgMusicMute: () => void;
   onBgMusicVolumeChange: (vol: number) => void;
+  transitionMarkers?: TimelineTransitionMarker[];
+  transitionsBank?: SavedTransitionPreset[];
+  selectedTransitionMarkerId?: string | null;
+  onSelectTransitionMarker?: (id: string | null) => void;
+  onAddTransitionMarker?: (timeSec: number, tag?: string) => void;
+  onUpdateTransitionMarker?: (id: string, patch: Partial<TimelineTransitionMarker>) => void;
+  onRemoveTransitionMarker?: (id: string) => void;
 }
 
 export function TimelineEditor({
@@ -81,12 +95,25 @@ export function TimelineEditor({
   onPickClipFaceJson,
   onToggleBgMusicMute,
   onBgMusicVolumeChange,
+  transitionMarkers = [],
+  transitionsBank = [],
+  selectedTransitionMarkerId = null,
+  onSelectTransitionMarker,
+  onAddTransitionMarker,
+  onUpdateTransitionMarker,
+  onRemoveTransitionMarker,
 }: TimelineEditorProps) {
   const trackAreaRef = useRef<HTMLDivElement | null>(null);
   const clipVideoInputRef = useRef<HTMLInputElement | null>(null);
   const clipBgInputRef = useRef<HTMLInputElement | null>(null);
   const clipMusicInputRef = useRef<HTMLInputElement | null>(null);
   const clipFaceInputRef = useRef<HTMLInputElement | null>(null);
+  const [showTransitionDrawer, setShowTransitionDrawer] = useState(false);
+
+  const selectedMarker = useMemo(
+    () => transitionMarkers.find((m) => m.id === selectedTransitionMarkerId) ?? null,
+    [transitionMarkers, selectedTransitionMarkerId],
+  );
 
   const { ranges } = useMemo(() => computeTimelineRanges(clips), [clips]);
   const safeTotal = Math.max(0.5, totalDurationSec);
@@ -137,15 +164,31 @@ export function TimelineEditor({
           </span>
         </div>
 
-        <button
-          type="button"
-          data-testid="timeline-add-clip-btn"
-          onClick={onAddClip}
-          className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[#E86A33]/70 bg-[#2A1B14] px-2.5 text-[11px] font-semibold text-[#F6B86B] transition-colors hover:bg-[#3A241A]"
-        >
-          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>Add Video Clip</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {onAddTransitionMarker && (
+            <button
+              type="button"
+              data-testid="timeline-add-transition-btn"
+              onClick={() => {
+                onAddTransitionMarker(currentTime);
+                setShowTransitionDrawer(true);
+              }}
+              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[#F6B86B]/60 bg-[#262016] px-2.5 text-[11px] font-semibold text-[#F6B86B] transition-colors hover:bg-[#332A1A]"
+            >
+              <Zap className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Add Transition</span>
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid="timeline-add-clip-btn"
+            onClick={onAddClip}
+            className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[#E86A33]/70 bg-[#2A1B14] px-2.5 text-[11px] font-semibold text-[#F6B86B] transition-colors hover:bg-[#3A241A]"
+          >
+            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Add Video Clip</span>
+          </button>
+        </div>
       </div>
 
       {/* Multi-track lanes */}
@@ -194,6 +237,21 @@ export function TimelineEditor({
 
         {/* Right scrubbable tracks area */}
         <div ref={trackAreaRef} className="relative min-w-0 select-none overflow-hidden">
+          {/* Transition marker guide lines spanning all tracks */}
+          {transitionMarkers.map((m) => {
+            const mPct = Math.max(0, Math.min(100, (m.timeSec / safeTotal) * 100));
+            const isSel = m.id === selectedTransitionMarkerId;
+            return (
+              <div
+                key={`guide_${m.id}`}
+                style={{ left: `${mPct}%` }}
+                className={`pointer-events-none absolute top-0 bottom-0 z-10 w-px border-l border-dashed ${
+                  isSel ? 'border-[#F6B86B]' : 'border-[#F6B86B]/55'
+                }`}
+              />
+            );
+          })}
+
           {/* Playhead line spanning all tracks */}
           <div
             className="pointer-events-none absolute top-0 bottom-0 z-20 w-0.5 bg-[#E86A33]"
@@ -374,14 +432,146 @@ export function TimelineEditor({
             >
               CHANNEL
             </span>
+            {transitionMarkers.map((m) => {
+              const mPct = Math.max(2, Math.min(96, (m.timeSec / safeTotal) * 100));
+              const isSel = m.id === selectedTransitionMarkerId;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  data-testid={`timeline-transition-marker-${m.id}`}
+                  title={`${m.tag} @ ${formatMarkerTime(m.timeSec)}`}
+                  style={{ left: `${mPct}%` }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSelectTransitionMarker?.(m.id);
+                    onSeek(m.timeSec);
+                  }}
+                  className={`absolute top-1 z-30 -translate-x-1/2 rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold leading-none transition-colors ${
+                    isSel
+                      ? 'border-[#FFE3B3] bg-[#E86A33] text-[#111315]'
+                      : 'border-[#F6B86B]/70 bg-[#2E2212] text-[#F6B86B] hover:bg-[#3F2E16]'
+                  }`}
+                >
+                  {m.tag}
+                </button>
+              );
+            })}
             <span className="ml-auto truncate text-[#6F7988]">
-              {bgMusicHasPreview && bgMusicName
-                ? 'Live preview includes BG music'
-                : 'Synced multi-clip preview'}
+              {transitionMarkers.length > 0
+                ? `${transitionMarkers.length} transition marker${transitionMarkers.length === 1 ? '' : 's'}`
+                : bgMusicHasPreview && bgMusicName
+                  ? 'Live preview includes BG music'
+                  : 'Synced multi-clip preview'}
             </span>
           </div>
         </div>
       </div>
+
+      {/* Transition Marker Entry & Bank Drawer */}
+      {selectedMarker && onUpdateTransitionMarker && onRemoveTransitionMarker && (
+        <div
+          data-testid="timeline-transition-editor"
+          className="rounded-md border border-[#5A4528] bg-[#1A1610] p-2.5 space-y-2"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-[10.5px] font-semibold text-[#F6B86B]">
+              <Zap className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Transition Marker @ {formatMarkerTime(selectedMarker.timeSec)}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => onRemoveTransitionMarker(selectedMarker.id)}
+              className="inline-flex h-6 items-center gap-1 rounded border border-[#4D2C2C] bg-[#241517] px-2 text-[10px] text-[#F4A6A3] hover:bg-[#331B1E]"
+            >
+              <Trash2 className="h-3 w-3" aria-hidden="true" />
+              <span>Remove</span>
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="flex items-center gap-1 text-[10px] text-[#B8A98E]">
+              <span>Time (s)</span>
+              <input
+                type="number"
+                data-testid="transition-marker-time-input"
+                min={0}
+                max={safeTotal}
+                step={0.1}
+                value={Number(selectedMarker.timeSec.toFixed(2))}
+                onChange={(e) => {
+                  const val = Math.max(0, Math.min(safeTotal, Number(e.target.value) || 0));
+                  onUpdateTransitionMarker(selectedMarker.id, { timeSec: val });
+                  onSeek(val);
+                }}
+                className="h-7 w-16 rounded border border-[#4B3A24] bg-[#0F0D09] px-1.5 font-mono text-[10.5px] text-[#FFE8C2] focus:border-[#F6B86B] focus:outline-none"
+              />
+            </label>
+
+            <label className="flex flex-1 min-w-[140px] items-center gap-1 text-[10px] text-[#B8A98E]">
+              <span>Tag</span>
+              <input
+                type="text"
+                data-testid="transition-marker-tag-input"
+                aria-label="Transition tag"
+                value={selectedMarker.tag}
+                placeholder="#Bokeh"
+                onChange={(e) =>
+                  onUpdateTransitionMarker(selectedMarker.id, {
+                    tag: e.target.value.startsWith('#') || e.target.value === ''
+                      ? e.target.value
+                      : `#${e.target.value}`,
+                  })
+                }
+                onBlur={(e) => {
+                  const norm = normalizeTransitionTag(e.target.value);
+                  if (norm) onUpdateTransitionMarker(selectedMarker.id, { tag: norm });
+                }}
+                className="h-7 flex-1 rounded border border-[#4B3A24] bg-[#0F0D09] px-2 font-mono text-[11px] text-[#F6B86B] focus:border-[#F6B86B] focus:outline-none"
+              />
+            </label>
+
+            <button
+              type="button"
+              data-testid="transition-bank-drawer-btn"
+              onClick={() => setShowTransitionDrawer((v) => !v)}
+              className="inline-flex h-7 items-center gap-1 rounded border border-[#4B3A24] bg-[#241D14] px-2.5 text-[10.5px] font-medium text-[#FFE8C2] hover:border-[#F6B86B]"
+            >
+              <span>Bank ({transitionsBank.length})</span>
+              <ChevronDown className="h-3 w-3" aria-hidden="true" />
+            </button>
+          </div>
+
+          {showTransitionDrawer && transitionsBank.length > 0 && (
+            <div
+              data-testid="transition-bank-drawer"
+              className="flex flex-wrap gap-1.5 border-t border-[#3A2E1E] pt-2"
+            >
+              {transitionsBank.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => {
+                    onUpdateTransitionMarker(selectedMarker.id, {
+                      tag: preset.tag,
+                      transitionId: preset.id,
+                    });
+                    setShowTransitionDrawer(false);
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded border px-2 py-1 text-[10.5px] transition-colors ${
+                    selectedMarker.tag.toLowerCase() === preset.tag.toLowerCase()
+                      ? 'border-[#F6B86B] bg-[#3B2C16] text-[#FFE8C2]'
+                      : 'border-[#3A3125] bg-[#14110D] text-[#D8C7AE] hover:border-[#F6B86B]/70'
+                  }`}
+                >
+                  <span className="font-mono font-semibold text-[#F6B86B]">{preset.tag}</span>
+                  <span className="text-[10px] text-[#9E927E]">{preset.name}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Selected BG music quick volume strip when music is loaded */}
       {bgMusicName && (
